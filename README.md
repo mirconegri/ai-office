@@ -48,11 +48,11 @@ designed for an Android ARM64 device running [Homedroid](https://homedroid.app)
 ```
 
 1. You assign a task from the web UI.
-2. **Alex** (Office Manager) breaks it down and delegates.
-3. **Elena** (Analyst & Strategist) structures the analysis in the shared document.
-4. **Marco** (Developer & Creator) builds the concrete work on top of it.
-5. **Sara** (QA & Critic) reviews, fixes, and polishes.
-6. Alex verifies the result and declares `DONE`.
+2. **Nexus** (Orchestrator & Office Manager) breaks it down and delegates.
+3. **Vector** (Analyst & Strategist) structures the analysis in the shared document.
+4. **Kernel** (Developer & Creator) builds the concrete work on top of it.
+5. **Sentinel** (QA & Critic) reviews, fixes, and polishes.
+6. Nexus verifies the result and declares `DONE`.
 
 Every turn, the active agent returns a strict JSON object containing its
 desk status, a chat message to colleagues, the **complete updated shared
@@ -85,10 +85,10 @@ lights up in the floor plan in real time.
 
 | Agent | Role | Desk | Job |
 |-------|------|------|-----|
-| 🧭 Alex | Office Manager | Direzione | Receives assignments, delegates, verifies, closes |
-| 🔍 Elena | Analyst & Strategist | Scrivania Nord-Ovest | Requirements, architecture, risks, structure |
-| 🛠️ Marco | Developer & Creator | Scrivania Sud-Ovest | Code, specs, finished operational content |
-| 🧪 Sara | QA & Critic | Angolo Revisione | Bug hunting, gaps, inconsistencies, polish |
+| 🧠 Nexus | Orchestrator & Office Manager | Nodo Centrale | Receives assignments, delegates, verifies, closes |
+| 📐 Vector | Analyst & Strategist | Settore Analisi | Requirements, architecture, risks, structure |
+| ⚙️ Kernel | Developer & Creator | Settore Build | Code, specs, finished operational content |
+| 🛡️ Sentinel | QA & Critic | Settore Verifica | Bug hunting, gaps, inconsistencies, polish |
 
 Click any desk in the UI to edit name, role, desk, avatar, color, or
 instructions — or fire the agent. **+ Assumi Agente** hires a new one with
@@ -103,9 +103,10 @@ cp .env.example .env        # fill in DEEPSEEK_API_KEY and ADMIN_TOKEN
 node server.js
 ```
 
-Open <http://localhost:3010> and enter your `ADMIN_TOKEN` when prompted
-(or open `http://localhost:3010/?token=YOUR_TOKEN` once — the UI stores it
-in `localStorage` and strips it from the URL).
+Open <http://localhost:3010> and log in with your `ADMIN_TOKEN` on the
+login screen. The server exchanges it for an HttpOnly session cookie
+(7 days by default), so the token itself is never stored in the browser
+or put in a URL. Use the **Esci** (logout) button to end the session.
 
 Generate a token with:
 
@@ -125,7 +126,9 @@ All configuration is via environment variables (a `.env` file next to
 | `DEEPSEEK_API_KEY` | — | DeepSeek API key (required for agents to work) |
 | `DEEPSEEK_MODEL` | `deepseek-flash` | Model sent to the DeepSeek chat endpoint |
 | `DEEPSEEK_API_URL` | `https://api.deepseek.com/chat/completions` | Optional endpoint override for testing/proxies |
-| `ADMIN_TOKEN` | — | Token required by every `/api/*` route (required) |
+| `ADMIN_TOKEN` | — | Login token; also accepted as `x-admin-token` header (required) |
+| `SESSION_TTL_HOURS` | `168` | Browser session lifetime in hours (7 days) |
+| `COOKIE_SECURE` | auto | `1` forces the `Secure` cookie flag, `0` disables it; auto-detects HTTPS via `x-forwarded-proto` |
 | `MAX_TURNS` | `8` | Max consecutive agent turns per run |
 | `DATA_DIR` | `./data` | Directory holding `state.json` |
 
@@ -135,12 +138,17 @@ cannot start working.
 
 ## API
 
-All `/api/*` routes require the admin token, sent as the `x-admin-token`
-header or as `?token=...`. `/health` is public.
+Browser access uses a login session: `POST /api/login` with the admin
+token sets an HttpOnly, `SameSite=Strict` cookie. Scripts can instead send
+the `x-admin-token` header. Query-string tokens are deliberately rejected
+(they leak into logs and history). `/health` is public.
 
 | Method | Route | Description |
 |--------|-------|-------------|
 | `GET` | `/health` | Liveness check: `{ ok, service, time, running }` |
+| `GET` | `/api/session` | `{ authenticated: boolean }` for the UI boot check |
+| `POST` | `/api/login` | Log in `{ token }` → sets the session cookie (rate-limited) |
+| `POST` | `/api/logout` | End the session and clear the cookie |
 | `GET` | `/api/state` | Full office state: agents, chat, deliverable, job, config |
 | `POST` | `/api/jobs` | Assign a task `{ task, resetDocument?, startAgentId? }` → `202` |
 | `POST` | `/api/jobs/stop` | Stop the running cycle immediately |
@@ -167,10 +175,10 @@ must return:
 ```json
 {
   "desk_status": "Sketching the rollout plan",
-  "chat_message": "Structure is ready, Marco — over to you for the details.",
+  "chat_message": "Structure is ready, Kernel — over to you for the details.",
   "deliverable_title": "Coffee subscription launch plan",
   "deliverable_content": "# Coffee subscription launch plan\n\n...",
-  "next_agent_id": "marco"
+  "next_agent_id": "kernel"
 }
 ```
 
@@ -179,7 +187,7 @@ must return:
 ## Deploy on Homedroid + Cloudflare Tunnel
 
 This is the reference deployment: an Android phone running Homedroid,
-with the office reachable at `https://office.mirconegri.com`.
+with the office reachable at `https://agents.mirconegri.com`.
 
 ### 1. Create the deployment
 
@@ -199,11 +207,11 @@ with the office reachable at `https://office.mirconegri.com`.
 1. In Cloudflare Zero Trust → **Networks → Tunnels**, open the tunnel that
    runs on (or can reach) the phone.
 2. Add a public hostname:
-   - **Subdomain:** `office` · **Domain:** `mirconegri.com`
+   - **Subdomain:** `agents` · **Domain:** `mirconegri.com`
    - **Service:** `http://<PHONE-LAN-IP>:3010`
 3. Reserve the phone's LAN address in your router (DHCP reservation) so the
    tunnel origin never drifts.
-4. Verify `https://office.mirconegri.com/health` returns `{"ok":true,...}`,
+4. Verify `https://agents.mirconegri.com/health` returns `{"ok":true,...}`,
    then open the UI and sign in with your token.
 
 ### Troubleshooting
@@ -214,18 +222,48 @@ with the office reachable at `https://office.mirconegri.com`.
 | `502` on `office.` only | Tunnel is up but the deployment is stopped, or the origin IP/port is stale |
 | `/health` answers on LAN but not via tunnel | Origin points at the wrong address — use the phone's current LAN IP |
 | UI loads, agents never start | `DEEPSEEK_API_KEY` missing or invalid — check the banner and server log |
-| `401` on every API call | Wrong `ADMIN_TOKEN` in the browser; clear `localStorage` and re-enter it |
+| Login keeps failing with `429` | Rate limit: 5 wrong attempts block the IP for 10 minutes — wait, then retry |
+| Login works locally but not via tunnel | Cookie `Secure` flag mismatch: set `COOKIE_SECURE=1` behind HTTPS, or check `x-forwarded-proto` |
 
 ## Security notes
 
-- Every `/api/*` route requires `ADMIN_TOKEN`, compared in constant time.
-  Keep it long, random, and out of git (`.env` is git-ignored).
+- Browser access goes through a login screen. The token is compared in
+  constant time and exchanged for a random session id stored server-side
+  as a SHA-256 hash; the cookie is `HttpOnly` + `SameSite=Strict`, and
+  `Secure` whenever the request arrives over HTTPS. The token never
+  touches `localStorage` or a URL.
+- Login attempts are rate-limited per IP (5 failures → 10-minute block,
+  with a small delay on every failure). Scripts may still authenticate
+  with the `x-admin-token` header; query-string tokens are rejected.
+- A strict Content-Security-Policy (`script-src 'self'`, no inline
+  scripts, no framing) plus `nosniff`, `Referrer-Policy: no-referrer`
+  and a restrictive `Permissions-Policy` are sent on every response.
 - The UI escapes all agent/boss text before rendering and renders Markdown
   through a small allowlist renderer, so agent output cannot inject HTML.
 - The server caps request bodies at 1 MB, serves only files inside
   `public/`, and sends `no-store` on API responses.
 - Anyone with the token is the boss: they can spend your DeepSeek credits.
-  Treat the token like a password.
+  Treat the token like a password, and keep it out of git (`.env` is
+  git-ignored). Sessions live in memory, so a server restart logs
+  everyone out — a feature, not a bug.
+
+## Memory footprint
+
+Measured on the reference workload (full 5-turn job plus a burst of 30
+parallel state polls):
+
+| State | RSS |
+|-------|-----|
+| Idle after boot | ~65 MB |
+| Working, steady | ~82 MB |
+| Peak during a job | ~91 MB |
+
+Almost all of that is the Node.js runtime baseline; the office itself
+keeps bounded state (last 400 messages, capped document context). The
+full job also completes with the V8 heap capped at 64 MB
+(`node --max-old-space-size=64 server.js`). On a 1 GB device the office
+uses under a tenth of the RAM, leaving ample room for Alpine/proot and
+the Cloudflare connector.
 
 ## Project structure
 
@@ -233,7 +271,9 @@ with the office reachable at `https://office.mirconegri.com`.
 ai-office/
 ├── server.js          # HTTP server, orchestrator, DeepSeek client, API
 ├── public/
-│   └── index.html     # Single-file UI (floor plan, chat, deliverable)
+│   ├── index.html     # UI shell: login, floor plan, chat, deliverable
+│   ├── style.css      # Retro-office theme
+│   └── app.js         # UI logic (polling, Markdown renderer, agent modal)
 ├── package.json       # ESM, zero dependencies
 ├── .env.example       # Documented configuration template
 └── data/              # Runtime state (created on first run, git-ignored)

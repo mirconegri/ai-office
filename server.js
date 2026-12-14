@@ -65,53 +65,63 @@ const MAX_BODY_BYTES = 1_000_000;
 const MAX_MESSAGES_KEPT = 400;
 const MAX_DELIVERABLE_CHARS = 60_000;
 
+// Browser sessions: the boss logs in once with ADMIN_TOKEN and receives an
+// HttpOnly cookie. The token itself never touches localStorage or the URL.
+const SESSION_COOKIE = 'ai_office_session';
+const SESSION_TTL_MS =
+  Math.max(1, Number(process.env.SESSION_TTL_HOURS || 168) || 168) * 3600_000;
+const LOGIN_MAX_FAILURES = 5;
+const LOGIN_WINDOW_MS = 10 * 60_000;
+const sessions = new Map(); // sha256(sessionId) -> { expiresAt, ip }
+const loginFailures = new Map(); // ip -> { count, firstAt, blockedUntil }
+
 // ---------------------------------------------------------------------------
 // Default team
 // ---------------------------------------------------------------------------
 function defaultAgents() {
   return [
     {
-      id: 'alex',
-      name: 'Alex',
-      role: 'Office Manager',
-      desk: 'Direzione',
-      avatar: '🧭',
+      id: 'nexus',
+      name: 'Nexus',
+      role: 'Orchestrator & Office Manager',
+      desk: 'Nodo Centrale',
+      avatar: '🧠',
       color: '#f5b942',
       persona:
-        'You are the Office Manager. You receive assignments from the boss, break them into clear parts, and delegate each part to the right specialist. You do not do specialist work yourself: analysis goes to the Analyst, production to the Developer/Creator, review to QA. At the end you verify the deliverable is complete and coherent, fix small inconsistencies yourself, and only then declare DONE.',
+        'You are Nexus, the orchestrator and Office Manager: the central node every task flows through. You receive assignments from the boss, break them into clear parts, and delegate each part to the right specialist. You do not do specialist work yourself: analysis goes to Vector, production to Kernel, review to Sentinel. At the end you verify the deliverable is complete and coherent, fix small inconsistencies yourself, and only then declare DONE.',
       desk_status: 'In attesa di incarichi',
     },
     {
-      id: 'elena',
-      name: 'Elena',
+      id: 'vector',
+      name: 'Vector',
       role: 'Analyst & Strategist',
-      desk: 'Scrivania Nord-Ovest',
-      avatar: '🔍',
+      desk: 'Settore Analisi',
+      avatar: '📐',
       color: '#39d0d8',
       persona:
-        'You are the Analyst & Strategist. You analyze requirements, architecture, risks, trade-offs and logical structure, and you write that analysis into the shared document as a clear outline with decisions and open points. You do not write final code or finished copy: when the structure is solid, hand the turn to Marco so he can build on it.',
+        'You are Vector, the Analyst & Strategist: you map every problem into a clear space of requirements, architecture, risks, trade-offs and logical structure, and you write that analysis into the shared document as a clear outline with decisions and open points. You do not write final code or finished copy: when the structure is solid, hand the turn to Kernel so it can build on it.',
       desk_status: 'In attesa di incarichi',
     },
     {
-      id: 'marco',
-      name: 'Marco',
+      id: 'kernel',
+      name: 'Kernel',
       role: 'Developer & Creator',
-      desk: 'Scrivania Sud-Ovest',
-      avatar: '🛠️',
+      desk: 'Settore Build',
+      avatar: '⚙️',
       color: '#7ee787',
       persona:
-        'You are the Developer & Creator. You turn Elena\u2019s analysis into complete, concrete work inside the shared document: working code, technical specifications, or finished operational content. Be specific and complete, never leave placeholders. When your part is done, hand the turn to Sara for review.',
+        'You are Kernel, the Developer & Creator: the core engine that turns Vector\u2019s analysis into complete, concrete work inside the shared document: working code, technical specifications, or finished operational content. Be specific and complete, never leave placeholders. When your part is done, hand the turn to Sentinel for review.',
       desk_status: 'In attesa di incarichi',
     },
     {
-      id: 'sara',
-      name: 'Sara',
+      id: 'sentinel',
+      name: 'Sentinel',
       role: 'QA & Critic',
-      desk: 'Angolo Revisione',
-      avatar: '🧪',
+      desk: 'Settore Verifica',
+      avatar: '🛡️',
       color: '#ff7b72',
       persona:
-        'You are QA & Critic. You review the shared document critically: hunt for bugs, gaps, contradictions, unclear passages and missing requirements. Fix what you can directly in the document and clearly note anything that still needs work. When the document is polished, hand the turn back to Alex for final closure.',
+        'You are Sentinel, QA & Critic: the guardian that reviews the shared document critically, hunting for bugs, gaps, contradictions, unclear passages and missing requirements. Fix what you can directly in the document and clearly note anything that still needs work. When the document is polished, hand the turn back to Nexus for final closure.',
       desk_status: 'In attesa di incarichi',
     },
   ];
@@ -218,8 +228,8 @@ function findAgent(id) {
 
 function managerAgent() {
   return (
-    state.agents.find((a) => a.id === 'alex') ||
-    state.agents.find((a) => /manager/i.test(a.role || '')) ||
+    state.agents.find((a) => a.id === 'nexus') ||
+    state.agents.find((a) => /manager|orchestrator/i.test(a.role || '')) ||
     state.agents[0] ||
     null
   );
@@ -599,13 +609,14 @@ function stopRun() {
 // ---------------------------------------------------------------------------
 // HTTP layer
 // ---------------------------------------------------------------------------
-function sendJson(res, status, payload) {
+function sendJson(res, status, payload, extraHeaders = {}) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
     'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
+    ...SECURITY_HEADERS,
+    ...extraHeaders,
   });
   res.end(body);
 }
@@ -640,15 +651,119 @@ function readBody(req) {
   });
 }
 
-function isAuthorized(req, url) {
+function tokenMatches(provided) {
   if (!ADMIN_TOKEN) return false;
-  const provided =
-    req.headers['x-admin-token'] || url.searchParams.get('token') || '';
-  const a = Buffer.from(String(provided));
+  const a = Buffer.from(String(provided || ''));
   const b = Buffer.from(ADMIN_TOKEN);
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
 }
+
+function clientIp(req) {
+  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return forwarded || req.socket.remoteAddress || 'unknown';
+}
+
+function parseCookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const eq = part.indexOf('=');
+    if (eq === -1) continue;
+    out[part.slice(0, eq).trim()] = decodeURIComponent(part.slice(eq + 1).trim());
+  }
+  return out;
+}
+
+function sessionKey(sessionId) {
+  return crypto.createHash('sha256').update(String(sessionId)).digest('hex');
+}
+
+function getSession(req) {
+  const sessionId = parseCookies(req)[SESSION_COOKIE];
+  if (!sessionId) return null;
+  const key = sessionKey(sessionId);
+  const session = sessions.get(key);
+  if (!session) return null;
+  if (Date.now() > session.expiresAt) {
+    sessions.delete(key);
+    return null;
+  }
+  return { key, ...session };
+}
+
+function isAuthorized(req) {
+  if (!ADMIN_TOKEN) return false;
+  if (getSession(req)) return true;
+  // Header token stays available for scripts/curl. Query-string tokens are
+  // deliberately not accepted: they leak into logs and browser history.
+  return tokenMatches(req.headers['x-admin-token']);
+}
+
+function cookieSecure(req) {
+  if (process.env.COOKIE_SECURE === '1') return true;
+  if (process.env.COOKIE_SECURE === '0') return false;
+  return String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https';
+}
+
+function sessionCookieHeader(req, sessionId) {
+  const parts = [
+    `${SESSION_COOKIE}=${encodeURIComponent(sessionId)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Strict',
+    `Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`,
+  ];
+  if (cookieSecure(req)) parts.push('Secure');
+  return parts.join('; ');
+}
+
+function clearCookieHeader(req) {
+  const parts = [
+    `${SESSION_COOKIE}=`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Strict',
+    'Max-Age=0',
+  ];
+  if (cookieSecure(req)) parts.push('Secure');
+  return parts.join('; ');
+}
+
+function loginBlockedForMs(ip) {
+  const rec = loginFailures.get(ip);
+  if (!rec) return 0;
+  if (rec.blockedUntil && Date.now() < rec.blockedUntil) {
+    return rec.blockedUntil - Date.now();
+  }
+  if (Date.now() - rec.firstAt > LOGIN_WINDOW_MS) loginFailures.delete(ip);
+  return 0;
+}
+
+function recordLoginFailure(ip) {
+  const now = Date.now();
+  const rec = loginFailures.get(ip);
+  if (!rec || now - rec.firstAt > LOGIN_WINDOW_MS) {
+    loginFailures.set(ip, { count: 1, firstAt: now, blockedUntil: 0 });
+    return;
+  }
+  rec.count += 1;
+  if (rec.count >= LOGIN_MAX_FAILURES) {
+    rec.blockedUntil = now + LOGIN_WINDOW_MS;
+  }
+}
+
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+};
+
+const CSP_HEADER =
+  "default-src 'self'; script-src 'self'; style-src 'self'; " +
+  "img-src 'self' data:; connect-src 'self'; font-src 'self'; " +
+  "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -669,8 +784,8 @@ async function serveStatic(req, res, url) {
     res.writeHead(200, {
       'Content-Type': MIME_TYPES[path.extname(filePath)] || 'application/octet-stream',
       'Cache-Control': 'no-cache',
-      'X-Content-Type-Options': 'nosniff',
-      'Referrer-Policy': 'no-referrer',
+      ...SECURITY_HEADERS,
+      'Content-Security-Policy': CSP_HEADER,
     });
     res.end(data);
   } catch {
@@ -707,15 +822,70 @@ function validateAgentInput(body, { partial = false } = {}) {
 }
 
 async function handleApi(req, res, url) {
+  const { pathname } = url;
+  const method = req.method;
+
   if (!ADMIN_TOKEN) {
     return sendError(res, 503, 'ADMIN_TOKEN is not configured on the server');
   }
-  if (!isAuthorized(req, url)) {
-    return sendError(res, 401, 'Unauthorized');
+
+  // --- Public session endpoints -------------------------------------------
+  if (method === 'GET' && pathname === '/api/session') {
+    return sendJson(res, 200, { authenticated: isAuthorized(req) });
   }
 
-  const { pathname } = url;
-  const method = req.method;
+  if (method === 'POST' && pathname === '/api/login') {
+    const ip = clientIp(req);
+    const blockedMs = loginBlockedForMs(ip);
+    if (blockedMs > 0) {
+      return sendJson(
+        res,
+        429,
+        { error: 'Too many failed attempts. Try again later.' },
+        { 'Retry-After': String(Math.ceil(blockedMs / 1000)) }
+      );
+    }
+    let body;
+    try {
+      body = await readBody(req);
+    } catch {
+      return sendError(res, 400, 'Invalid request');
+    }
+    if (!tokenMatches(body.token || body.password || '')) {
+      recordLoginFailure(ip);
+      // Small delay slows down guessing without hurting real logins.
+      await new Promise((r) => setTimeout(r, 400));
+      return sendError(res, 401, 'Invalid token');
+    }
+    loginFailures.delete(ip);
+    const sessionId = crypto.randomBytes(32).toString('hex');
+    sessions.set(sessionKey(sessionId), {
+      expiresAt: Date.now() + SESSION_TTL_MS,
+      ip,
+    });
+    return sendJson(
+      res,
+      200,
+      { ok: true },
+      { 'Set-Cookie': sessionCookieHeader(req, sessionId) }
+    );
+  }
+
+  if (method === 'POST' && pathname === '/api/logout') {
+    const session = getSession(req);
+    if (session) sessions.delete(session.key);
+    return sendJson(
+      res,
+      200,
+      { ok: true },
+      { 'Set-Cookie': clearCookieHeader(req) }
+    );
+  }
+
+  // --- Everything else requires a session or the header token ------------
+  if (!isAuthorized(req)) {
+    return sendError(res, 401, 'Unauthorized');
+  }
 
   try {
     // GET /api/state
