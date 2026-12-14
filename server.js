@@ -1,0 +1,898 @@
+// ai-office — a self-hosted virtual office where a team of AI agents
+// works at simulated desks, hands turns to each other, and produces a
+// shared Markdown deliverable.
+//
+// Zero external dependencies: only Node.js >= 18 built-in modules.
+// Start with: node server.js
+
+import http from 'node:http';
+import { readFile, writeFile, rename, mkdir } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+// ---------------------------------------------------------------------------
+// Minimal .env loader (no dependencies). Real environment variables win.
+// ---------------------------------------------------------------------------
+async function loadDotEnv() {
+  const envPath = path.join(__dirname, '.env');
+  if (!existsSync(envPath)) return;
+  try {
+    const text = await readFile(envPath, 'utf8');
+    for (const line of text.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eq = trimmed.indexOf('=');
+      if (eq === -1) continue;
+      const key = trimmed.slice(0, eq).trim();
+      let value = trimmed.slice(eq + 1).trim();
+      if (
+        (value.startsWith('"') && value.endsWith('"')) ||
+        (value.startsWith("'") && value.endsWith("'"))
+      ) {
+        value = value.slice(1, -1);
+      }
+      if (key && process.env[key] === undefined) process.env[key] = value;
+    }
+  } catch {
+    // A broken .env must never prevent startup; defaults still apply.
+  }
+}
+await loadDotEnv();
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+const HOST = process.env.HOST || '0.0.0.0';
+const PORT = Number(process.env.PORT || 3010);
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
+const DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY || '';
+const DEEPSEEK_MODEL = process.env.DEEPSEEK_MODEL || 'deepseek-flash';
+// Official endpoint by default; DEEPSEEK_API_URL may override it for
+// local testing or an OpenAI-compatible proxy.
+const DEEPSEEK_URL =
+  process.env.DEEPSEEK_API_URL || 'https://api.deepseek.com/chat/completions';
+const MAX_TURNS = Math.max(1, Number(process.env.MAX_TURNS || 8) || 8);
+const TURN_PAUSE_MS = 1200;
+const API_TIMEOUT_MS = 120_000;
+const DATA_DIR = path.resolve(__dirname, process.env.DATA_DIR || './data');
+const STATE_FILE = path.join(DATA_DIR, 'state.json');
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const MAX_BODY_BYTES = 1_000_000;
+const MAX_MESSAGES_KEPT = 400;
+const MAX_DELIVERABLE_CHARS = 60_000;
+
+// ---------------------------------------------------------------------------
+// Default team
+// ---------------------------------------------------------------------------
+function defaultAgents() {
+  return [
+    {
+      id: 'alex',
+      name: 'Alex',
+      role: 'Office Manager',
+      desk: 'Direzione',
+      avatar: '🧭',
+      color: '#f5b942',
+      persona:
+        'You are the Office Manager. You receive assignments from the boss, break them into clear parts, and delegate each part to the right specialist. You do not do specialist work yourself: analysis goes to the Analyst, production to the Developer/Creator, review to QA. At the end you verify the deliverable is complete and coherent, fix small inconsistencies yourself, and only then declare DONE.',
+      desk_status: 'In attesa di incarichi',
+    },
+    {
+      id: 'elena',
+      name: 'Elena',
+      role: 'Analyst & Strategist',
+      desk: 'Scrivania Nord-Ovest',
+      avatar: '🔍',
+      color: '#39d0d8',
+      persona:
+        'You are the Analyst & Strategist. You analyze requirements, architecture, risks, trade-offs and logical structure, and you write that analysis into the shared document as a clear outline with decisions and open points. You do not write final code or finished copy: when the structure is solid, hand the turn to Marco so he can build on it.',
+      desk_status: 'In attesa di incarichi',
+    },
+    {
+      id: 'marco',
+      name: 'Marco',
+      role: 'Developer & Creator',
+      desk: 'Scrivania Sud-Ovest',
+      avatar: '🛠️',
+      color: '#7ee787',
+      persona:
+        'You are the Developer & Creator. You turn Elena\u2019s analysis into complete, concrete work inside the shared document: working code, technical specifications, or finished operational content. Be specific and complete, never leave placeholders. When your part is done, hand the turn to Sara for review.',
+      desk_status: 'In attesa di incarichi',
+    },
+    {
+      id: 'sara',
+      name: 'Sara',
+      role: 'QA & Critic',
+      desk: 'Angolo Revisione',
+      avatar: '🧪',
+      color: '#ff7b72',
+      persona:
+        'You are QA & Critic. You review the shared document critically: hunt for bugs, gaps, contradictions, unclear passages and missing requirements. Fix what you can directly in the document and clearly note anything that still needs work. When the document is polished, hand the turn back to Alex for final closure.',
+      desk_status: 'In attesa di incarichi',
+    },
+  ];
+}
+
+function freshState() {
+  return {
+    version: 1,
+    agents: defaultAgents(),
+    messages: [
+      {
+        id: crypto.randomUUID(),
+        ts: new Date().toISOString(),
+        type: 'system',
+        text: 'Ufficio aperto. Assegna un incarico per mettere la squadra al lavoro.',
+      },
+    ],
+    deliverable: {
+      title: 'Nessun documento attivo',
+      content:
+        '# Nessun documento attivo\n\nAssegna un incarico dalla colonna centrale: la squadra produrrà qui il documento di lavoro condiviso.\n',
+      updatedBy: null,
+      updatedAt: null,
+    },
+    job: {
+      running: false,
+      status: 'idle', // idle | running | completed | stopped | error | max_turns
+      task: '',
+      turn: 0,
+      maxTurns: MAX_TURNS,
+      currentAgentId: null,
+      workingAgentId: null,
+      startedAt: null,
+      finishedAt: null,
+      lastError: null,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// State persistence (serialized, atomic writes)
+// ---------------------------------------------------------------------------
+let state = freshState();
+let saveChain = Promise.resolve();
+
+async function loadState() {
+  await mkdir(DATA_DIR, { recursive: true });
+  if (!existsSync(STATE_FILE)) {
+    await saveState();
+    return;
+  }
+  try {
+    const raw = await readFile(STATE_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    const base = freshState();
+    state = {
+      ...base,
+      ...parsed,
+      job: { ...base.job, ...(parsed.job || {}), running: false, workingAgentId: null },
+    };
+    if (!Array.isArray(state.agents) || state.agents.length === 0) {
+      state.agents = defaultAgents();
+    }
+    if (state.job.status === 'running') {
+      state.job.status = 'stopped';
+      pushMessage('system', 'Server riavviato durante un lavoro: il ciclo è stato interrotto. Invia una direttiva per riprendere.');
+    }
+  } catch (err) {
+    console.error('Could not load state.json, starting fresh:', err.message);
+    state = freshState();
+    await saveState();
+  }
+}
+
+function saveState() {
+  const snapshot = JSON.stringify(state, null, 2);
+  saveChain = saveChain.then(async () => {
+    const tmp = `${STATE_FILE}.tmp`;
+    await writeFile(tmp, snapshot, 'utf8');
+    await rename(tmp, STATE_FILE);
+  }).catch((err) => console.error('State save failed:', err.message));
+  return saveChain;
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function pushMessage(type, text, extra = {}) {
+  const msg = { id: crypto.randomUUID(), ts: nowIso(), type, text, ...extra };
+  state.messages.push(msg);
+  if (state.messages.length > MAX_MESSAGES_KEPT) {
+    state.messages = state.messages.slice(-MAX_MESSAGES_KEPT);
+  }
+  return msg;
+}
+
+function findAgent(id) {
+  return state.agents.find((a) => a.id === id) || null;
+}
+
+function managerAgent() {
+  return (
+    state.agents.find((a) => a.id === 'alex') ||
+    state.agents.find((a) => /manager/i.test(a.role || '')) ||
+    state.agents[0] ||
+    null
+  );
+}
+
+function slugify(text) {
+  const slug = String(text || 'agent')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return slug || 'agent';
+}
+
+function uniqueAgentId(name) {
+  const base = slugify(name);
+  if (!findAgent(base)) return base;
+  return `${base}-${crypto.randomBytes(3).toString('hex')}`;
+}
+
+function cleanText(value, maxLen) {
+  return String(value ?? '').trim().slice(0, maxLen);
+}
+
+function publicState() {
+  return {
+    agents: state.agents,
+    messages: state.messages.slice(-200),
+    deliverable: state.deliverable,
+    job: state.job,
+    config: {
+      model: DEEPSEEK_MODEL,
+      maxTurns: MAX_TURNS,
+      hasApiKey: Boolean(DEEPSEEK_API_KEY),
+    },
+  };
+}
+
+function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new Error('Aborted'));
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener(
+      'abort',
+      () => {
+        clearTimeout(timer);
+        reject(new Error('Aborted'));
+      },
+      { once: true }
+    );
+  });
+}
+
+// ---------------------------------------------------------------------------
+// DeepSeek call + prompt construction
+//
+// Context-caching strategy: the system prompt starts with a static block
+// (office rules, this agent's identity, the colleague roster) that only
+// changes when the team changes. Dynamic content (current task, shared
+// document, recent chat) is appended at the very end so DeepSeek can
+// reuse the cached prefix across turns.
+// ---------------------------------------------------------------------------
+function buildStaticSystemPrompt(agent) {
+  const roster = state.agents
+    .map(
+      (a) =>
+        `- id "${a.id}": ${a.name} — ${a.role}, seated at ${a.desk}.` +
+        (a.id === agent.id ? ' (this is you)' : '')
+    )
+    .join('\n');
+
+  return [
+    'You are an AI agent working in a small virtual office. You have a physical desk, a strict role, and colleagues you collaborate with by passing turns. The team produces ONE shared Markdown document (the deliverable).',
+    '',
+    '## Office rules (never break them)',
+    '1. Stay strictly inside your own role and competence. If part of the work belongs to a colleague, say so in chat and pass the turn to that colleague instead of doing their job badly.',
+    '2. The shared document is cumulative: always return the COMPLETE updated document, integrating and preserving valid work from colleagues. Never delete good content; improve, extend, or fix it.',
+    '3. Speak to your colleagues in the office chat like a real teammate: brief, concrete, in the same language as the boss\u2019s assignment (default Italian if unclear).',
+    '4. Pass the turn deliberately: choose the colleague whose competence is needed next. Only the Office Manager may declare the job DONE, after verifying the final result.',
+    '5. Be concrete and complete. No placeholders, no TODOs, no "to be defined later" unless the boss explicitly asked for an outline.',
+    '',
+    '## Who you are',
+    `Your id: "${agent.id}"`,
+    `Your name: ${agent.name}`,
+    `Your role: ${agent.role}`,
+    `Your desk: ${agent.desk} (you are seated here; refer to your workspace naturally)`,
+    `Your instructions: ${agent.persona}`,
+    '',
+    '## Colleagues in the office today',
+    roster,
+    '',
+    '## Required output format',
+    'Reply with a single valid JSON object, no markdown fences, with exactly these fields:',
+    '- "desk_status": what you are doing at your desk right now, max 45 characters.',
+    '- "chat_message": what you say out loud to your colleagues in the office chat (1-4 sentences).',
+    '- "deliverable_title": the updated title of the shared document.',
+    '- "deliverable_content": the COMPLETE updated shared document in Markdown.',
+    '- "next_agent_id": the exact id of the colleague who should work next, or "DONE" if the work is complete and verified.',
+  ].join('\n');
+}
+
+function buildDynamicContext() {
+  const recent = state.messages
+    .slice(-12)
+    .map((m) => {
+      if (m.type === 'agent') return `[${m.agentName || m.agentId}] ${m.text}`;
+      if (m.type === 'boss') return `[BOSS] ${m.text}`;
+      return `[SYSTEM] ${m.text}`;
+    })
+    .join('\n');
+
+  const doc =
+    state.deliverable.content.length > MAX_DELIVERABLE_CHARS
+      ? `${state.deliverable.content.slice(0, MAX_DELIVERABLE_CHARS)}\n\n[...document truncated for context...]`
+      : state.deliverable.content;
+
+  return [
+    '',
+    '## Current assignment from the boss',
+    state.job.task || '(no assignment yet)',
+    '',
+    '## Shared document right now',
+    `Title: ${state.deliverable.title}`,
+    '---',
+    doc,
+    '---',
+    '',
+    '## Recent office chat',
+    recent || '(silence so far)',
+  ].join('\n');
+}
+
+function parseAgentJson(content) {
+  if (!content || typeof content !== 'string') return null;
+  try {
+    return JSON.parse(content);
+  } catch {
+    const start = content.indexOf('{');
+    const end = content.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      try {
+        return JSON.parse(content.slice(start, end + 1));
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+async function callDeepSeek(agent, runSignal, correctionNote = '') {
+  const system =
+    buildStaticSystemPrompt(agent) + '\n' + buildDynamicContext() + correctionNote;
+
+  const controller = new AbortController();
+  const onRunAbort = () => controller.abort(new Error('Stopped by boss'));
+  if (runSignal.aborted) onRunAbort();
+  runSignal.addEventListener('abort', onRunAbort, { once: true });
+  const timeout = setTimeout(
+    () => controller.abort(new Error('DeepSeek API timeout')),
+    API_TIMEOUT_MS
+  );
+
+  try {
+    const res = await fetch(DEEPSEEK_URL, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${DEEPSEEK_API_KEY}`,
+      },
+      body: JSON.stringify({
+        model: DEEPSEEK_MODEL,
+        response_format: { type: 'json_object' },
+        temperature: 0.6,
+        messages: [
+          { role: 'system', content: system },
+          {
+            role: 'user',
+            content:
+              'It is your turn. Do your part of the work now, update the shared document, speak to your colleagues, and pass the turn. Reply with the JSON object only.',
+          },
+        ],
+      }),
+    });
+
+    if (!res.ok) {
+      const bodyText = await res.text().catch(() => '');
+      throw new Error(
+        `DeepSeek API error ${res.status}: ${bodyText.slice(0, 300) || res.statusText}`
+      );
+    }
+
+    const data = await res.json();
+    const content = data?.choices?.[0]?.message?.content;
+    const parsed = parseAgentJson(content);
+    if (!parsed) throw new Error('MALFORMED_JSON');
+    return parsed;
+  } finally {
+    clearTimeout(timeout);
+    runSignal.removeEventListener('abort', onRunAbort);
+  }
+}
+
+function normalizeAgentOutput(raw, agent) {
+  const deskStatus =
+    cleanText(raw.desk_status, 45) || 'Al lavoro alla scrivania';
+  const chatMessage =
+    cleanText(raw.chat_message, 2000) ||
+    `${agent.name} ha aggiornato il documento condiviso.`;
+  const title =
+    cleanText(raw.deliverable_title, 200) || state.deliverable.title;
+  let content =
+    typeof raw.deliverable_content === 'string'
+      ? raw.deliverable_content.trim()
+      : '';
+  if (!content) content = state.deliverable.content;
+  if (content.length > MAX_DELIVERABLE_CHARS * 2) {
+    content = content.slice(0, MAX_DELIVERABLE_CHARS * 2);
+  }
+
+  let next = cleanText(raw.next_agent_id, 80);
+  if (next !== 'DONE' && !findAgent(next)) {
+    // Fallback routing: next colleague in roster order, wrapping around.
+    const idx = state.agents.findIndex((a) => a.id === agent.id);
+    const fallback = state.agents[(idx + 1) % state.agents.length];
+    next = fallback && fallback.id !== agent.id ? fallback.id : 'DONE';
+  }
+  return { deskStatus, chatMessage, title, content, next };
+}
+
+// ---------------------------------------------------------------------------
+// Orchestrator
+// ---------------------------------------------------------------------------
+let currentAbort = null;
+let currentRunId = null;
+
+async function runOffice(startAgentId) {
+  const runId = crypto.randomUUID();
+  currentRunId = runId;
+  const abort = new AbortController();
+  currentAbort = abort;
+
+  state.job.running = true;
+  state.job.status = 'running';
+  state.job.turn = 0;
+  state.job.maxTurns = MAX_TURNS;
+  state.job.startedAt = nowIso();
+  state.job.finishedAt = null;
+  state.job.lastError = null;
+
+  const manager = managerAgent();
+  let currentId =
+    startAgentId && findAgent(startAgentId)
+      ? startAgentId
+      : manager?.id || state.agents[0]?.id;
+
+  await saveState();
+
+  try {
+    while (state.job.turn < MAX_TURNS) {
+      if (abort.signal.aborted) throw new Error('Aborted');
+
+      const agent = findAgent(currentId) || state.agents[0];
+      if (!agent) throw new Error('No agents in the office');
+
+      state.job.currentAgentId = agent.id;
+      state.job.workingAgentId = agent.id;
+      agent.desk_status = 'Sta elaborando…';
+      await saveState();
+
+      let raw;
+      try {
+        raw = await callDeepSeek(agent, abort.signal);
+      } catch (err) {
+        if (err.message === 'MALFORMED_JSON') {
+          raw = await callDeepSeek(
+            agent,
+            abort.signal,
+            '\n\nIMPORTANT: your previous reply was not valid JSON. Reply again with ONLY the valid JSON object described above, no extra text.'
+          );
+        } else {
+          throw err;
+        }
+      }
+
+      const out = normalizeAgentOutput(raw, agent);
+
+      agent.desk_status = out.deskStatus;
+      pushMessage('agent', out.chatMessage, {
+        agentId: agent.id,
+        agentName: agent.name,
+        avatar: agent.avatar,
+        color: agent.color,
+        deskStatus: out.deskStatus,
+      });
+      state.deliverable = {
+        title: out.title,
+        content: out.content,
+        updatedBy: agent.name,
+        updatedAt: nowIso(),
+      };
+      state.job.turn += 1;
+
+      if (out.next === 'DONE') {
+        const mgr = managerAgent();
+        if (mgr && agent.id !== mgr.id) {
+          pushMessage(
+            'system',
+            `${agent.name} ritiene il lavoro completo: verifica finale a ${mgr.name}.`
+          );
+          currentId = mgr.id;
+          state.job.currentAgentId = currentId;
+          state.job.workingAgentId = null;
+          await saveState();
+          await sleep(TURN_PAUSE_MS, abort.signal);
+          continue;
+        }
+        state.job.status = 'completed';
+        pushMessage(
+          'system',
+          `Lavoro completato e verificato da ${agent.name} in ${state.job.turn} turni. Il deliverable è pronto nella colonna di destra.`
+        );
+        break;
+      }
+
+      currentId = out.next;
+      state.job.currentAgentId = currentId;
+      state.job.workingAgentId = null;
+      await saveState();
+      await sleep(TURN_PAUSE_MS, abort.signal);
+    }
+
+    if (state.job.status === 'running') {
+      state.job.status = 'max_turns';
+      pushMessage(
+        'system',
+        `Limite di ${MAX_TURNS} turni raggiunto: l\u2019ufficio si ferma qui per evitare loop. Invia una direttiva per far proseguire il lavoro.`
+      );
+    }
+  } catch (err) {
+    if (err.name === 'AbortError' || err.message === 'Aborted' || abort.signal.aborted) {
+      state.job.status = 'stopped';
+      pushMessage('system', 'Ciclo interrotto dal capo. Il documento resta com\u2019è: invia una direttiva per riprendere.');
+    } else {
+      state.job.status = 'error';
+      state.job.lastError = String(err.message || err).slice(0, 500);
+      pushMessage('system', `Errore durante il lavoro: ${state.job.lastError}`);
+      console.error('Office run error:', err);
+    }
+  } finally {
+    if (currentRunId === runId) {
+      state.job.running = false;
+      state.job.workingAgentId = null;
+      state.job.finishedAt = nowIso();
+      for (const a of state.agents) {
+        if (a.desk_status === 'Sta elaborando…') a.desk_status = 'In attesa';
+      }
+      currentAbort = null;
+      currentRunId = null;
+      await saveState();
+    }
+  }
+}
+
+function startRun(startAgentId) {
+  // Fire and forget: the HTTP response returns immediately, the office
+  // works in the background and the frontend follows via /api/state.
+  runOffice(startAgentId).catch((err) => console.error('Run crashed:', err));
+}
+
+function stopRun() {
+  if (currentAbort) currentAbort.abort();
+}
+
+// ---------------------------------------------------------------------------
+// HTTP layer
+// ---------------------------------------------------------------------------
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(body);
+}
+
+function sendError(res, status, message) {
+  sendJson(res, status, { error: message });
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        reject(new Error('Body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const text = Buffer.concat(chunks).toString('utf8');
+      if (!text.trim()) return resolve({});
+      try {
+        resolve(JSON.parse(text));
+      } catch {
+        reject(new Error('Invalid JSON body'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function isAuthorized(req, url) {
+  if (!ADMIN_TOKEN) return false;
+  const provided =
+    req.headers['x-admin-token'] || url.searchParams.get('token') || '';
+  const a = Buffer.from(String(provided));
+  const b = Buffer.from(ADMIN_TOKEN);
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+};
+
+async function serveStatic(req, res, url) {
+  let pathname = decodeURIComponent(url.pathname);
+  if (pathname === '/') pathname = '/index.html';
+  const filePath = path.normalize(path.join(PUBLIC_DIR, pathname));
+  if (!filePath.startsWith(PUBLIC_DIR)) return sendError(res, 403, 'Forbidden');
+  try {
+    const data = await readFile(filePath);
+    res.writeHead(200, {
+      'Content-Type': MIME_TYPES[path.extname(filePath)] || 'application/octet-stream',
+      'Cache-Control': 'no-cache',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+    });
+    res.end(data);
+  } catch {
+    sendError(res, 404, 'Not found');
+  }
+}
+
+function validateAgentInput(body, { partial = false } = {}) {
+  const out = {};
+  const fields = [
+    ['name', 60],
+    ['role', 80],
+    ['desk', 80],
+    ['avatar', 8],
+    ['color', 16],
+    ['persona', 4000],
+  ];
+  for (const [field, max] of fields) {
+    if (body[field] !== undefined) out[field] = cleanText(body[field], max);
+    else if (!partial && field !== 'avatar' && field !== 'color') out[field] = '';
+  }
+  if (!partial) {
+    if (!out.name) return { error: 'Agent name is required' };
+    if (!out.role) return { error: 'Agent role is required' };
+    if (!out.desk) return { error: 'Agent desk is required' };
+    if (!out.persona) return { error: 'Agent persona/instructions are required' };
+    if (!out.avatar) out.avatar = '🪑';
+    if (!out.color) out.color = '#39d0d8';
+  }
+  if (out.color !== undefined && !/^#[0-9a-fA-F]{3,8}$/.test(out.color)) {
+    return { error: 'Color must be a hex value like #39d0d8' };
+  }
+  return { value: out };
+}
+
+async function handleApi(req, res, url) {
+  if (!ADMIN_TOKEN) {
+    return sendError(res, 503, 'ADMIN_TOKEN is not configured on the server');
+  }
+  if (!isAuthorized(req, url)) {
+    return sendError(res, 401, 'Unauthorized');
+  }
+
+  const { pathname } = url;
+  const method = req.method;
+
+  try {
+    // GET /api/state
+    if (method === 'GET' && pathname === '/api/state') {
+      return sendJson(res, 200, publicState());
+    }
+
+    // POST /api/jobs — assign a new task
+    if (method === 'POST' && pathname === '/api/jobs') {
+      const body = await readBody(req);
+      const task = cleanText(body.task, 8000);
+      if (!task) return sendError(res, 400, 'Task is required');
+      if (!DEEPSEEK_API_KEY) {
+        return sendError(res, 400, 'DEEPSEEK_API_KEY is not configured on the server');
+      }
+      if (state.job.running) {
+        return sendError(res, 409, 'The office is already working. Stop it first or send a directive.');
+      }
+      if (state.agents.length === 0) return sendError(res, 400, 'No agents in the office');
+
+      state.job.task = task;
+      state.job.turn = 0;
+      state.job.lastError = null;
+      pushMessage('boss', task);
+      if (body.resetDocument) {
+        const title = task.length > 80 ? `${task.slice(0, 77)}…` : task;
+        state.deliverable = {
+          title,
+          content: `# ${title}\n\n**Incarico:** ${task}\n\n_La squadra sta iniziando il lavoro…_\n`,
+          updatedBy: 'Capo',
+          updatedAt: nowIso(),
+        };
+        pushMessage('system', 'Nuovo incarico assegnato. Documento azzerato: la squadra parte da una pagina pulita.');
+      } else {
+        pushMessage('system', 'Nuovo incarico assegnato. La squadra continua dal documento corrente.');
+      }
+      await saveState();
+      startRun(cleanText(body.startAgentId, 80) || null);
+      return sendJson(res, 202, { ok: true, state: publicState() });
+    }
+
+    // POST /api/jobs/stop
+    if (method === 'POST' && pathname === '/api/jobs/stop') {
+      if (!state.job.running) return sendJson(res, 200, { ok: true, state: publicState() });
+      stopRun();
+      return sendJson(res, 202, { ok: true, state: publicState() });
+    }
+
+    // POST /api/jobs/nudge — boss directive; resumes work if idle
+    if (method === 'POST' && pathname === '/api/jobs/nudge') {
+      const body = await readBody(req);
+      const message = cleanText(body.message, 8000);
+      if (!message) return sendError(res, 400, 'Message is required');
+      pushMessage('boss', message);
+
+      if (state.job.running) {
+        pushMessage('system', 'Direttiva del capo registrata: sarà letta dal prossimo turno.');
+        await saveState();
+        return sendJson(res, 202, { ok: true, resumed: false, state: publicState() });
+      }
+
+      if (!DEEPSEEK_API_KEY) {
+        await saveState();
+        return sendError(res, 400, 'DEEPSEEK_API_KEY is not configured on the server');
+      }
+      if (!state.job.task) state.job.task = message;
+      pushMessage('system', 'Il capo ha dato una direttiva: l\u2019ufficio riprende il lavoro.');
+      await saveState();
+      startRun(state.job.currentAgentId || null);
+      return sendJson(res, 202, { ok: true, resumed: true, state: publicState() });
+    }
+
+    // POST /api/agents — hire
+    if (method === 'POST' && pathname === '/api/agents') {
+      const body = await readBody(req);
+      const { value, error } = validateAgentInput(body);
+      if (error) return sendError(res, 400, error);
+      const agent = {
+        id: uniqueAgentId(value.name),
+        ...value,
+        desk_status: 'Appena assunto',
+      };
+      state.agents.push(agent);
+      pushMessage('system', `${agent.name} (${agent.role}) è stato assunto e si è seduto a: ${agent.desk}.`);
+      await saveState();
+      return sendJson(res, 201, { ok: true, agent, state: publicState() });
+    }
+
+    // PUT/PATCH/DELETE /api/agents/:id
+    const agentMatch = pathname.match(/^\/api\/agents\/([^/]+)$/);
+    if (agentMatch) {
+      const id = decodeURIComponent(agentMatch[1]);
+      const agent = findAgent(id);
+      if (!agent) return sendError(res, 404, 'Agent not found');
+
+      if (method === 'PUT' || method === 'PATCH') {
+        const body = await readBody(req);
+        const { value, error } = validateAgentInput(body, { partial: true });
+        if (error) return sendError(res, 400, error);
+        Object.assign(agent, value);
+        pushMessage('system', `Scheda di ${agent.name} aggiornata dal capo.`);
+        await saveState();
+        return sendJson(res, 200, { ok: true, agent, state: publicState() });
+      }
+
+      if (method === 'DELETE') {
+        if (state.agents.length <= 1) {
+          return sendError(res, 400, 'The office needs at least one agent');
+        }
+        if (state.job.workingAgentId === id) {
+          return sendError(res, 409, 'This agent is working right now. Stop the job first.');
+        }
+        state.agents = state.agents.filter((a) => a.id !== id);
+        if (state.job.currentAgentId === id) {
+          state.job.currentAgentId = managerAgent()?.id || state.agents[0].id;
+        }
+        pushMessage('system', `${agent.name} è stato licenziato. La scrivania ${agent.desk} è libera.`);
+        await saveState();
+        return sendJson(res, 200, { ok: true, state: publicState() });
+      }
+    }
+
+    // POST /api/reset — clear chat/document/job (agents kept unless asked)
+    if (method === 'POST' && pathname === '/api/reset') {
+      const body = await readBody(req).catch(() => ({}));
+      stopRun();
+      const keepAgents = body.resetAgents ? defaultAgents() : state.agents;
+      state = freshState();
+      state.agents = keepAgents;
+      await saveState();
+      return sendJson(res, 200, { ok: true, state: publicState() });
+    }
+
+    return sendError(res, 404, 'API route not found');
+  } catch (err) {
+    if (err.message === 'Invalid JSON body' || err.message === 'Body too large') {
+      return sendError(res, 400, err.message);
+    }
+    console.error('API error:', err);
+    return sendError(res, 500, 'Internal server error');
+  }
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+
+  if (url.pathname === '/health') {
+    return sendJson(res, 200, {
+      ok: true,
+      service: 'ai-office',
+      time: nowIso(),
+      running: state.job.running,
+    });
+  }
+
+  if (url.pathname.startsWith('/api/')) {
+    return handleApi(req, res, url);
+  }
+
+  if (req.method === 'GET') return serveStatic(req, res, url);
+  return sendError(res, 405, 'Method not allowed');
+});
+
+await loadState();
+
+server.listen(PORT, HOST, () => {
+  console.log(`ai-office listening on http://${HOST}:${PORT}`);
+  console.log(`Data directory: ${DATA_DIR}`);
+  if (!ADMIN_TOKEN) console.warn('WARNING: ADMIN_TOKEN is not set — /api/* will return 503.');
+  if (!DEEPSEEK_API_KEY) console.warn('WARNING: DEEPSEEK_API_KEY is not set — agents cannot work yet.');
+});
+
+function shutdown(signal) {
+  console.log(`Received ${signal}, shutting down…`);
+  stopRun();
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 3000).unref();
+}
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));

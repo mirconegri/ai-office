@@ -1,0 +1,12 @@
+# Secrets
+.env
+
+# Dependencies (none today, but keep the repo clean)
+node_modules/
+
+# Runtime state (agents, chat, deliverables live here)
+data/
+
+# Logs and OS noise
+*.log
+.DS_Store
