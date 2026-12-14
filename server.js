@@ -98,35 +98,182 @@ function cleanSecret(value) {
   return v;
 }
 const ADMIN_TOKEN = cleanSecret(envGet('ADMIN_TOKEN'));
-const DEEPSEEK_API_KEY = cleanSecret(envGet('DEEPSEEK_API_KEY'));
-const DEEPSEEK_MODEL = envGet('DEEPSEEK_MODEL') || 'deepseek-flash';
-// Official endpoint by default. DEEPSEEK_API_URL may override it for
-// local testing or an OpenAI-compatible proxy, and accepts either the
-// base URL (https://api.deepseek.com) or the full chat endpoint
-// (https://api.deepseek.com/chat/completions).
-function normalizeDeepSeekUrl(raw) {
-  const url = String(raw || '').trim().replace(/\/+$/, '');
-  if (!url) return 'https://api.deepseek.com/chat/completions';
-  return url.endsWith('/chat/completions') ? url : `${url}/chat/completions`;
-}
-const DEEPSEEK_URL = normalizeDeepSeekUrl(envGet('DEEPSEEK_API_URL'));
 
-// Thinking mode is on by default at the API (effort "high"). Leave both
-// unset for the API defaults; set DEEPSEEK_THINKING=disabled for faster,
-// cheaper turns, or DEEPSEEK_REASONING_EFFORT=low|high|max to tune it.
-const DEEPSEEK_THINKING = String(envGet('DEEPSEEK_THINKING') || '')
-  .trim()
-  .toLowerCase();
-const DEEPSEEK_REASONING_EFFORT = String(
-  envGet('DEEPSEEK_REASONING_EFFORT') || ''
-)
-  .trim()
-  .toLowerCase();
-const MAX_TURNS = Math.max(1, Number(envGet('MAX_TURNS') || 8) || 8);
-const TURN_PAUSE_MS = 1200;
-const API_TIMEOUT_MS = 120_000;
+// ---------------------------------------------------------------------------
+// AI providers and runtime settings
+//
+// Any OpenAI-compatible chat API can power the office. DeepSeek is the
+// default; OpenRouter and arbitrary custom endpoints are first-class.
+// Environment variables provide the boot defaults, and the in-app
+// Settings menu can override them at runtime (persisted in
+// DATA_DIR/settings.json, API key included, never sent back to clients).
+// ---------------------------------------------------------------------------
+const PROVIDERS = {
+  deepseek: {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    baseUrl: 'https://api.deepseek.com',
+    defaultModel: 'deepseek-flash',
+    modelHint: 'deepseek-flash is DeepSeek V4.1 Flash; deepseek-v4-pro is the larger model',
+    supportsThinking: true,
+  },
+  openrouter: {
+    id: 'openrouter',
+    label: 'OpenRouter',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    defaultModel: 'deepseek/deepseek-v4.1-flash',
+    modelHint: 'Any OpenRouter model id, e.g. deepseek/deepseek-v4.1-flash or openai/gpt-5-mini',
+    supportsThinking: true,
+  },
+  custom: {
+    id: 'custom',
+    label: 'Custom (OpenAI-compatible)',
+    baseUrl: '',
+    defaultModel: '',
+    modelHint: 'Model id exactly as your endpoint expects it',
+    supportsThinking: false,
+  },
+};
+
+function normalizeBaseUrl(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/chat\/completions$/, '');
+}
+
+function chatEndpoint(baseUrl) {
+  const base = normalizeBaseUrl(baseUrl);
+  return base ? `${base}/chat/completions` : '';
+}
+
+function modelsEndpoint(baseUrl) {
+  const base = normalizeBaseUrl(baseUrl);
+  return base ? `${base}/models` : '';
+}
+
+function envProviderDefaults() {
+  const providerId = String(
+    envGet('AI_PROVIDER') || 'deepseek'
+  ).toLowerCase();
+  const provider = PROVIDERS[providerId] ? providerId : 'deepseek';
+  return {
+    provider,
+    apiKey:
+      cleanSecret(envGet('AI_API_KEY')) ||
+      cleanSecret(envGet('DEEPSEEK_API_KEY')) ||
+      cleanSecret(envGet('OPENROUTER_API_KEY')),
+    model:
+      envGet('AI_MODEL') ||
+      envGet('DEEPSEEK_MODEL') ||
+      PROVIDERS[provider].defaultModel,
+    baseUrl:
+      normalizeBaseUrl(envGet('AI_BASE_URL') || envGet('DEEPSEEK_API_URL')) ||
+      PROVIDERS[provider].baseUrl,
+    thinking: String(
+      envGet('AI_THINKING') || envGet('DEEPSEEK_THINKING') || ''
+    )
+      .trim()
+      .toLowerCase(),
+    reasoningEffort: String(
+      envGet('AI_REASONING_EFFORT') || envGet('DEEPSEEK_REASONING_EFFORT') || ''
+    )
+      .trim()
+      .toLowerCase(),
+    temperature: clampNumber(envGet('AI_TEMPERATURE'), 0.6, 0, 2),
+    maxTurns: Math.max(1, Number(envGet('MAX_TURNS') || 8) || 8),
+    turnPauseMs: Math.max(0, Number(envGet('TURN_PAUSE_MS') ?? 1200) || 0),
+  };
+}
+
+function clampNumber(value, fallback, min, max) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
 const DATA_DIR = path.resolve(__dirname, envGet('DATA_DIR') || './data');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
+const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
+
+let settings = envProviderDefaults();
+
+async function loadSettings() {
+  try {
+    const raw = await readFile(SETTINGS_FILE, 'utf8');
+    const saved = JSON.parse(raw);
+    settings = sanitizeSettings({ ...settings, ...saved }, settings);
+  } catch {
+    // No settings file yet: environment defaults stand.
+  }
+}
+
+function sanitizeSettings(input, fallback) {
+  const provider = PROVIDERS[input.provider] ? input.provider : fallback.provider;
+  const preset = PROVIDERS[provider];
+  const thinking = ['enabled', 'disabled'].includes(
+    String(input.thinking || '').toLowerCase()
+  )
+    ? String(input.thinking).toLowerCase()
+    : '';
+  const reasoningEffort = ['low', 'high', 'max'].includes(
+    String(input.reasoningEffort || '').toLowerCase()
+  )
+    ? String(input.reasoningEffort).toLowerCase()
+    : '';
+  return {
+    provider,
+    apiKey: cleanSecret(input.apiKey ?? fallback.apiKey),
+    model: String(input.model || preset.defaultModel || '').trim().slice(0, 200),
+    baseUrl: normalizeBaseUrl(input.baseUrl || preset.baseUrl).slice(0, 500),
+    thinking,
+    reasoningEffort,
+    temperature: clampNumber(input.temperature, fallback.temperature, 0, 2),
+    maxTurns: Math.min(50, Math.max(1, Number(input.maxTurns) || fallback.maxTurns)),
+    turnPauseMs: Math.min(
+      30_000,
+      Math.max(0, Number(input.turnPauseMs ?? fallback.turnPauseMs) || 0)
+    ),
+  };
+}
+
+async function saveSettings() {
+  await mkdir(DATA_DIR, { recursive: true });
+  const tmp = `${SETTINGS_FILE}.tmp`;
+  await writeFile(tmp, JSON.stringify(settings, null, 2), {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  await rename(tmp, SETTINGS_FILE);
+}
+
+function publicSettings() {
+  const preset = PROVIDERS[settings.provider];
+  return {
+    provider: settings.provider,
+    model: settings.model,
+    baseUrl: settings.baseUrl,
+    thinking: settings.thinking,
+    reasoningEffort: settings.reasoningEffort,
+    temperature: settings.temperature,
+    maxTurns: settings.maxTurns,
+    turnPauseMs: settings.turnPauseMs,
+    hasApiKey: Boolean(settings.apiKey),
+    apiKeyMasked: settings.apiKey
+      ? `••••${settings.apiKey.slice(-4)}`
+      : '',
+    providers: Object.values(PROVIDERS).map((p) => ({
+      id: p.id,
+      label: p.label,
+      baseUrl: p.baseUrl,
+      defaultModel: p.defaultModel,
+      modelHint: p.modelHint,
+    })),
+    presetLabel: preset.label,
+  };
+}
+
+const API_TIMEOUT_MS = 120_000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const MAX_BODY_BYTES = 1_000_000;
 const MAX_MESSAGES_KEPT = 400;
@@ -218,7 +365,7 @@ function freshState() {
       status: 'idle', // idle | running | completed | stopped | error | max_turns
       task: '',
       turn: 0,
-      maxTurns: MAX_TURNS,
+      maxTurns: settings.maxTurns,
       currentAgentId: null,
       workingAgentId: null,
       startedAt: null,
@@ -329,9 +476,11 @@ function publicState() {
     deliverable: state.deliverable,
     job: state.job,
     config: {
-      model: DEEPSEEK_MODEL,
-      maxTurns: MAX_TURNS,
-      hasApiKey: Boolean(DEEPSEEK_API_KEY),
+      provider: settings.provider,
+      providerLabel: PROVIDERS[settings.provider].label,
+      model: settings.model,
+      maxTurns: settings.maxTurns,
+      hasApiKey: Boolean(settings.apiKey),
     },
   };
 }
@@ -448,7 +597,34 @@ function parseAgentJson(content) {
   }
 }
 
-async function callDeepSeek(agent, runSignal, correctionNote = '') {
+function providerHeaders(cfg) {
+  const headers = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${cfg.apiKey}`,
+  };
+  if (cfg.provider === 'openrouter') {
+    headers['X-Title'] = 'ai-office';
+    headers['HTTP-Referer'] = 'https://github.com/mirconegri/ai-office';
+  }
+  return headers;
+}
+
+function providerThinkingParams(cfg) {
+  if (!PROVIDERS[cfg.provider]?.supportsThinking) return {};
+  if (cfg.provider === 'openrouter') {
+    if (cfg.thinking === 'disabled') return { reasoning: { effort: 'none' } };
+    if (cfg.reasoningEffort) return { reasoning: { effort: cfg.reasoningEffort } };
+    return {};
+  }
+  // DeepSeek native shape.
+  return {
+    ...(cfg.thinking ? { thinking: { type: cfg.thinking } } : {}),
+    ...(cfg.reasoningEffort ? { reasoning_effort: cfg.reasoningEffort } : {}),
+  };
+}
+
+async function callAI(agent, runSignal, correctionNote = '') {
+  const cfg = settings;
   const system =
     buildStaticSystemPrompt(agent) + '\n' + buildDynamicContext() + correctionNote;
 
@@ -457,47 +633,63 @@ async function callDeepSeek(agent, runSignal, correctionNote = '') {
   if (runSignal.aborted) onRunAbort();
   runSignal.addEventListener('abort', onRunAbort, { once: true });
   const timeout = setTimeout(
-    () => controller.abort(new Error('DeepSeek API timeout')),
+    () => controller.abort(new Error('AI API timeout')),
     API_TIMEOUT_MS
   );
 
-  try {
-    const res = await fetch(DEEPSEEK_URL, {
+  const baseBody = {
+    model: cfg.model,
+    temperature: cfg.temperature,
+    ...providerThinkingParams(cfg),
+    messages: [
+      { role: 'system', content: system },
+      {
+        role: 'user',
+        content:
+          'It is your turn. Do your part of the work now, update the shared document, speak to your colleagues, and pass the turn. Reply with the JSON object only.',
+      },
+    ],
+  };
+
+  async function postChat(body) {
+    const res = await fetch(chatEndpoint(cfg.baseUrl), {
       method: 'POST',
       signal: controller.signal,
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${DEEPSEEK_API_KEY}`,
-      },
-      body: JSON.stringify({
-        model: DEEPSEEK_MODEL,
-        response_format: { type: 'json_object' },
-        temperature: 0.6,
-        ...(DEEPSEEK_THINKING === 'enabled' || DEEPSEEK_THINKING === 'disabled'
-          ? { thinking: { type: DEEPSEEK_THINKING } }
-          : {}),
-        ...(['low', 'high', 'max'].includes(DEEPSEEK_REASONING_EFFORT)
-          ? { reasoning_effort: DEEPSEEK_REASONING_EFFORT }
-          : {}),
-        messages: [
-          { role: 'system', content: system },
-          {
-            role: 'user',
-            content:
-              'It is your turn. Do your part of the work now, update the shared document, speak to your colleagues, and pass the turn. Reply with the JSON object only.',
-          },
-        ],
-      }),
+      headers: providerHeaders(cfg),
+      body: JSON.stringify(body),
     });
-
     if (!res.ok) {
       const bodyText = await res.text().catch(() => '');
-      throw new Error(
-        `DeepSeek API error ${res.status}: ${bodyText.slice(0, 300) || res.statusText}`
+      const err = new Error(
+        `${PROVIDERS[cfg.provider].label} API error ${res.status}: ${bodyText.slice(0, 300) || res.statusText}`
       );
+      err.status = res.status;
+      err.bodyText = bodyText;
+      throw err;
+    }
+    return res.json();
+  }
+
+  try {
+    let data;
+    try {
+      data = await postChat({
+        ...baseBody,
+        response_format: { type: 'json_object' },
+      });
+    } catch (err) {
+      // Some OpenAI-compatible endpoints reject response_format. Retry
+      // once without it; the JSON contract is still enforced by parsing.
+      if (
+        err.status === 400 &&
+        /response_format|json_object|json mode/i.test(err.bodyText || '')
+      ) {
+        data = await postChat(baseBody);
+      } else {
+        throw err;
+      }
     }
 
-    const data = await res.json();
     const content = data?.choices?.[0]?.message?.content;
     const parsed = parseAgentJson(content);
     if (!parsed) throw new Error('MALFORMED_JSON');
@@ -505,6 +697,44 @@ async function callDeepSeek(agent, runSignal, correctionNote = '') {
   } finally {
     clearTimeout(timeout);
     runSignal.removeEventListener('abort', onRunAbort);
+  }
+}
+
+// Test a candidate provider configuration against its /models endpoint.
+async function testProvider(candidate) {
+  const cfg = sanitizeSettings(candidate, settings);
+  const url = modelsEndpoint(cfg.baseUrl);
+  if (!url) return { ok: false, error: 'Base URL is empty' };
+  if (!cfg.apiKey) return { ok: false, error: 'API key is empty' };
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 20_000);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: providerHeaders(cfg),
+    });
+    if (!res.ok) {
+      const bodyText = await res.text().catch(() => '');
+      return {
+        ok: false,
+        error: `${PROVIDERS[cfg.provider].label} API error ${res.status}: ${bodyText.slice(0, 200) || res.statusText}`,
+      };
+    }
+    const data = await res.json().catch(() => ({}));
+    const ids = Array.isArray(data?.data)
+      ? data.data.map((m) => m.id).filter(Boolean)
+      : [];
+    return {
+      ok: true,
+      provider: cfg.provider,
+      model: cfg.model,
+      modelFound: ids.length ? ids.includes(cfg.model) : null,
+      modelsCount: ids.length,
+    };
+  } catch (err) {
+    return { ok: false, error: String(err.message || err).slice(0, 300) };
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
@@ -550,7 +780,7 @@ async function runOffice(startAgentId) {
   state.job.running = true;
   state.job.status = 'running';
   state.job.turn = 0;
-  state.job.maxTurns = MAX_TURNS;
+  state.job.maxTurns = settings.maxTurns;
   state.job.startedAt = nowIso();
   state.job.finishedAt = null;
   state.job.lastError = null;
@@ -564,7 +794,7 @@ async function runOffice(startAgentId) {
   await saveState();
 
   try {
-    while (state.job.turn < MAX_TURNS) {
+    while (state.job.turn < state.job.maxTurns) {
       if (abort.signal.aborted) throw new Error('Aborted');
 
       const agent = findAgent(currentId) || state.agents[0];
@@ -577,10 +807,10 @@ async function runOffice(startAgentId) {
 
       let raw;
       try {
-        raw = await callDeepSeek(agent, abort.signal);
+        raw = await callAI(agent, abort.signal);
       } catch (err) {
         if (err.message === 'MALFORMED_JSON') {
-          raw = await callDeepSeek(
+          raw = await callAI(
             agent,
             abort.signal,
             '\n\nIMPORTANT: your previous reply was not valid JSON. Reply again with ONLY the valid JSON object described above, no extra text.'
@@ -619,7 +849,7 @@ async function runOffice(startAgentId) {
           state.job.currentAgentId = currentId;
           state.job.workingAgentId = null;
           await saveState();
-          await sleep(TURN_PAUSE_MS, abort.signal);
+          await sleep(settings.turnPauseMs, abort.signal);
           continue;
         }
         state.job.status = 'completed';
@@ -634,14 +864,14 @@ async function runOffice(startAgentId) {
       state.job.currentAgentId = currentId;
       state.job.workingAgentId = null;
       await saveState();
-      await sleep(TURN_PAUSE_MS, abort.signal);
+      await sleep(settings.turnPauseMs, abort.signal);
     }
 
     if (state.job.status === 'running') {
       state.job.status = 'max_turns';
       pushMessage(
         'system',
-        `Limite di ${MAX_TURNS} turni raggiunto: l\u2019ufficio si ferma qui per evitare loop. Invia una direttiva per far proseguire il lavoro.`
+        `Turn limit of ${state.job.maxTurns} reached: the office stops here to avoid loops. Send a directive to keep the work going.`
       );
     }
   } catch (err) {
@@ -962,6 +1192,38 @@ async function handleApi(req, res, url) {
   }
 
   try {
+    // Settings: provider, model, API key and office behaviour.
+    if (method === 'GET' && pathname === '/api/settings') {
+      return sendJson(res, 200, { settings: publicSettings() });
+    }
+    if (method === 'PUT' && pathname === '/api/settings') {
+      const body = await readBody(req);
+      const next = { ...settings, ...body };
+      // An empty key field keeps the saved key; clearApiKey removes it
+      // (falling back to any key provided by the environment).
+      if (body.clearApiKey) {
+        next.apiKey = envProviderDefaults().apiKey;
+      } else if (!String(body.apiKey || '').trim()) {
+        next.apiKey = settings.apiKey;
+      }
+      settings = sanitizeSettings(next, settings);
+      if (!settings.model) {
+        return sendError(res, 400, 'Model is required');
+      }
+      if (!settings.baseUrl) {
+        return sendError(res, 400, 'Base URL is required for this provider');
+      }
+      await saveSettings();
+      return sendJson(res, 200, { ok: true, settings: publicSettings() });
+    }
+    if (method === 'POST' && pathname === '/api/settings/test') {
+      const body = await readBody(req);
+      const candidate = { ...settings, ...body };
+      if (!String(body.apiKey || '').trim()) candidate.apiKey = settings.apiKey;
+      const result = await testProvider(candidate);
+      return sendJson(res, result.ok ? 200 : 400, result);
+    }
+
     // GET /api/state
     if (method === 'GET' && pathname === '/api/state') {
       return sendJson(res, 200, publicState());
@@ -972,8 +1234,8 @@ async function handleApi(req, res, url) {
       const body = await readBody(req);
       const task = cleanText(body.task, 8000);
       if (!task) return sendError(res, 400, 'Task is required');
-      if (!DEEPSEEK_API_KEY) {
-        return sendError(res, 400, 'DEEPSEEK_API_KEY is not configured on the server');
+      if (!settings.apiKey) {
+        return sendError(res, 400, 'No AI API key configured. Open Settings and add one.');
       }
       if (state.job.running) {
         return sendError(res, 409, 'The office is already working. Stop it first or send a directive.');
@@ -1021,9 +1283,9 @@ async function handleApi(req, res, url) {
         return sendJson(res, 202, { ok: true, resumed: false, state: publicState() });
       }
 
-      if (!DEEPSEEK_API_KEY) {
+      if (!settings.apiKey) {
         await saveState();
-        return sendError(res, 400, 'DEEPSEEK_API_KEY is not configured on the server');
+        return sendError(res, 400, 'No AI API key configured. Open Settings and add one.');
       }
       if (!state.job.task) state.job.task = message;
       pushMessage('system', 'Il capo ha dato una direttiva: l\u2019ufficio riprende il lavoro.');
@@ -1116,8 +1378,9 @@ const server = http.createServer(async (req, res) => {
       // misconfigured deployment from outside, without leaking secrets.
       config: {
         adminToken: Boolean(ADMIN_TOKEN),
-        deepseekKey: Boolean(DEEPSEEK_API_KEY),
-        model: DEEPSEEK_MODEL,
+        aiKey: Boolean(settings.apiKey),
+        provider: settings.provider,
+        model: settings.model,
       },
     });
   }
@@ -1130,6 +1393,7 @@ const server = http.createServer(async (req, res) => {
   return sendError(res, 405, 'Method not allowed');
 });
 
+await loadSettings();
 await loadState();
 
 server.on('error', (err) => {
@@ -1146,16 +1410,18 @@ server.on('error', (err) => {
 server.listen(PORT, HOST, () => {
   console.log(`ai-office listening on http://${HOST}:${PORT}`);
   console.log(`Data directory: ${DATA_DIR}`);
-  console.log(`DeepSeek model: ${DEEPSEEK_MODEL} | endpoint: ${DEEPSEEK_URL}`);
+  console.log(
+    `AI provider: ${PROVIDERS[settings.provider].label} | model: ${settings.model} | endpoint: ${chatEndpoint(settings.baseUrl)}`
+  );
 
   // Env diagnostics (names and lengths only, never values): they let the
   // boss verify in the hosting logs that the variables actually reached
   // this process, and spot typos in variable names.
   const relevant = Object.keys(process.env).filter((k) =>
-    /ADMIN|TOKEN|DEEPSEEK|PORT|HOST|DATA_DIR|SESSION|COOKIE|MAX_TURNS/i.test(k)
+    /ADMIN|TOKEN|DEEPSEEK|OPENROUTER|AI_|PORT|HOST|DATA_DIR|SESSION|COOKIE|MAX_TURNS/i.test(k)
   );
   console.log(
-    `Env check: ADMIN_TOKEN=${ADMIN_TOKEN ? `present (${ADMIN_TOKEN.length} chars)` : 'MISSING'} | DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY ? `present (${DEEPSEEK_API_KEY.length} chars)` : 'MISSING'}`
+    `Env check: ADMIN_TOKEN=${ADMIN_TOKEN ? `present (${ADMIN_TOKEN.length} chars)` : 'MISSING'} | AI API key=${settings.apiKey ? `present (${settings.apiKey.length} chars)` : 'MISSING'}`
   );
   console.log(
     `Env names seen by this process: ${relevant.length ? relevant.sort().join(', ') : '(none relevant)'}`
@@ -1170,8 +1436,10 @@ server.listen(PORT, HOST, () => {
       'WARNING: ADMIN_TOKEN did not reach this process — login will return 503. Check the variable name is exactly ADMIN_TOKEN on THIS deployment, then restart it. Fallback: put a .env file next to server.js (or in DATA_DIR) containing ADMIN_TOKEN=...'
     );
   }
-  if (!DEEPSEEK_API_KEY) {
-    console.warn('WARNING: DEEPSEEK_API_KEY is not set — agents cannot work yet.');
+  if (!settings.apiKey) {
+    console.warn(
+      'WARNING: no AI API key configured — agents cannot work yet. Set DEEPSEEK_API_KEY / AI_API_KEY, or add the key later in the in-app Settings menu.'
+    );
   }
 });
 
