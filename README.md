@@ -124,8 +124,10 @@ All configuration is via environment variables (a `.env` file next to
 | `PORT` | `3010` | HTTP port |
 | `HOST` | `0.0.0.0` | Bind address |
 | `DEEPSEEK_API_KEY` | — | DeepSeek API key (required for agents to work) |
-| `DEEPSEEK_MODEL` | `deepseek-flash` | Model sent to the DeepSeek chat endpoint |
-| `DEEPSEEK_API_URL` | `https://api.deepseek.com/chat/completions` | Optional endpoint override for testing/proxies |
+| `DEEPSEEK_MODEL` | `deepseek-flash` | Model id sent to the API (see note below) |
+| `DEEPSEEK_API_URL` | `https://api.deepseek.com/chat/completions` | Optional override; accepts the base URL or the full endpoint |
+| `DEEPSEEK_THINKING` | *(API default: enabled)* | `disabled` for faster/cheaper turns |
+| `DEEPSEEK_REASONING_EFFORT` | *(API default: high)* | `low`, `high`, or `max` |
 | `ADMIN_TOKEN` | — | Login token; also accepted as `x-admin-token` header (required) |
 | `SESSION_TTL_HOURS` | `168` | Browser session lifetime in hours (7 days) |
 | `COOKIE_SECURE` | auto | `1` forces the `Secure` cookie flag, `0` disables it; auto-detects HTTPS via `x-forwarded-proto` |
@@ -135,6 +137,15 @@ All configuration is via environment variables (a `.env` file next to
 Without `ADMIN_TOKEN` the API fails closed (`503`); without
 `DEEPSEEK_API_KEY` the UI loads and explains what is missing, but agents
 cannot start working.
+
+> **Which model id?** `deepseek-flash` *is* DeepSeek V4.1 Flash. Per the
+> official [Models & Pricing](https://api-docs.deepseek.com/quick_start/pricing)
+> page, that id is currently served by **DeepSeek-V4.1-Flash-1214** with
+> JSON output support and a 1M context window. `DeepSeek-V4.1-Flash` is
+> only the display name — never send it as the model. The other current
+> id is `deepseek-v4-pro`. Thinking mode is on by default (effort
+> `high`); the office reads only the final `content`, so reasoning never
+> leaks into the deliverable.
 
 ## API
 

@@ -51,10 +51,28 @@ const PORT = Number(process.env.PORT || 3010);
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
 const DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY || '';
 const DEEPSEEK_MODEL = process.env.DEEPSEEK_MODEL || 'deepseek-flash';
-// Official endpoint by default; DEEPSEEK_API_URL may override it for
-// local testing or an OpenAI-compatible proxy.
-const DEEPSEEK_URL =
-  process.env.DEEPSEEK_API_URL || 'https://api.deepseek.com/chat/completions';
+// Official endpoint by default. DEEPSEEK_API_URL may override it for
+// local testing or an OpenAI-compatible proxy, and accepts either the
+// base URL (https://api.deepseek.com) or the full chat endpoint
+// (https://api.deepseek.com/chat/completions).
+function normalizeDeepSeekUrl(raw) {
+  const url = String(raw || '').trim().replace(/\/+$/, '');
+  if (!url) return 'https://api.deepseek.com/chat/completions';
+  return url.endsWith('/chat/completions') ? url : `${url}/chat/completions`;
+}
+const DEEPSEEK_URL = normalizeDeepSeekUrl(process.env.DEEPSEEK_API_URL);
+
+// Thinking mode is on by default at the API (effort "high"). Leave both
+// unset for the API defaults; set DEEPSEEK_THINKING=disabled for faster,
+// cheaper turns, or DEEPSEEK_REASONING_EFFORT=low|high|max to tune it.
+const DEEPSEEK_THINKING = String(process.env.DEEPSEEK_THINKING || '')
+  .trim()
+  .toLowerCase();
+const DEEPSEEK_REASONING_EFFORT = String(
+  process.env.DEEPSEEK_REASONING_EFFORT || ''
+)
+  .trim()
+  .toLowerCase();
 const MAX_TURNS = Math.max(1, Number(process.env.MAX_TURNS || 8) || 8);
 const TURN_PAUSE_MS = 1200;
 const API_TIMEOUT_MS = 120_000;
@@ -406,6 +424,12 @@ async function callDeepSeek(agent, runSignal, correctionNote = '') {
         model: DEEPSEEK_MODEL,
         response_format: { type: 'json_object' },
         temperature: 0.6,
+        ...(DEEPSEEK_THINKING === 'enabled' || DEEPSEEK_THINKING === 'disabled'
+          ? { thinking: { type: DEEPSEEK_THINKING } }
+          : {}),
+        ...(['low', 'high', 'max'].includes(DEEPSEEK_REASONING_EFFORT)
+          ? { reasoning_effort: DEEPSEEK_REASONING_EFFORT }
+          : {}),
         messages: [
           { role: 'system', content: system },
           {
