@@ -1,125 +1,262 @@
-<!DOCTYPE html>
-<html lang="it">
+<!doctype html>
+<html lang="en">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AI Office — Ufficio Virtuale</title>
-<link rel="stylesheet" href="/style.css">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>AI Office</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23101114'/%3E%3Crect x='7' y='7' width='8' height='8' rx='2' fill='%23e8a33d'/%3E%3Crect x='17' y='7' width='8' height='8' rx='2' fill='%233a3c42'/%3E%3Crect x='7' y='17' width='8' height='8' rx='2' fill='%233a3c42'/%3E%3Crect x='17' y='17' width='8' height='8' rx='2' fill='%235da97e'/%3E%3C/svg%3E">
 </head>
 <body>
 
-<!-- Login -->
-<div id="loginScreen">
-  <div class="login-card" id="loginCard">
-    <div class="login-logo">AI <span class="amber">OFFICE</span> <span class="cyan">//</span></div>
-    <div class="login-sub">accesso riservato · la squadra è dentro che ti aspetta</div>
-    <label for="loginToken">Token di accesso</label>
-    <input type="password" id="loginToken" autocomplete="current-password" placeholder="Incolla il tuo ADMIN_TOKEN">
-    <div class="login-error" id="loginError"></div>
-    <button class="btn-amber btn-block" id="loginBtn">Entra in ufficio</button>
-    <div class="login-note">Sessione protetta con cookie HttpOnly: il token non viene mai salvato nel browser.</div>
-  </div>
-</div>
-
-<header>
-  <div>
-    <div class="logo">AI <span class="amber">OFFICE</span> <span class="cyan">//</span></div>
-    <div class="tagline">ufficio virtuale self-hosted · squadra di agenti al lavoro</div>
-  </div>
-  <div class="spacer"></div>
-  <span class="pill"><span id="connDot" class="dot"></span><span id="connText">connessione…</span></span>
-  <span class="pill">Stato: <strong id="jobStatus">—</strong></span>
-  <span class="pill">Turno: <strong id="turnInfo">0/8</strong></span>
-  <span class="pill">Modello: <strong id="modelInfo">—</strong></span>
-  <button id="logoutBtn" title="Chiudi la sessione">Esci</button>
-</header>
-
-<main>
-  <!-- LEFT: floor plan -->
-  <section class="col" id="colOffice">
-    <div class="col-head">
-      <h2>🏢 Piantina Ufficio</h2>
-      <span class="sub">Clicca una scrivania per modificare l'agente. La scrivania illuminata sta lavorando ora.</span>
-    </div>
-    <div class="col-body">
-      <div class="warn" id="apiWarn">⚠️ DEEPSEEK_API_KEY non configurata sul server: gli agenti non possono lavorare finché non la imposti nelle variabili d'ambiente.</div>
-      <div class="floor"><div class="desks" id="desks"></div></div>
-      <button class="btn-cyan btn-block" id="hireBtn">+ Assumi Agente</button>
-      <div class="controls">
-        <button class="btn-red" id="stopBtn">⏹ Stop immediato</button>
-        <button id="resetBtn">↺ Azzera ufficio (chat + documento)</button>
-        <span class="hint">Lo Stop interrompe subito il ciclo. L'azzeramento mantiene la squadra ma cancella chat, documento e incarico corrente.</span>
+  <!-- Login -->
+  <div id="loginScreen" class="login-screen" hidden>
+    <form id="loginForm" class="login-card" autocomplete="off">
+      <div class="login-mark" aria-hidden="true">
+        <svg viewBox="0 0 32 32" width="40" height="40"><rect x="2" y="2" width="12" height="12" rx="3" fill="#e8a33d"/><rect x="18" y="2" width="12" height="12" rx="3" fill="#2c2e34"/><rect x="2" y="18" width="12" height="12" rx="3" fill="#2c2e34"/><rect x="18" y="18" width="12" height="12" rx="3" fill="#5da97e"/></svg>
       </div>
-    </div>
-  </section>
+      <h1>AI Office</h1>
+      <p class="login-sub">Sign in to supervise the team</p>
+      <label class="field-label" for="loginToken">Admin token</label>
+      <input id="loginToken" type="password" autocomplete="current-password" placeholder="Paste your admin token" required>
+      <p id="loginError" class="form-error" role="alert"></p>
+      <button id="loginBtn" type="submit" class="btn btn-primary btn-block">Enter office</button>
+      <p class="login-note">The token is exchanged for a secure session cookie. It is never stored in the browser.</p>
+    </form>
+  </div>
 
-  <!-- CENTER: chat -->
-  <section class="col" id="colChat">
-    <div class="col-head">
-      <h2>💬 Canale Interno</h2>
-      <span class="sub">Dialoghi tra colleghi, tue direttive ed eventi di sistema, in tempo reale.</span>
-    </div>
-    <div class="col-body" id="chatWrap"><div id="chat"></div></div>
-    <div class="composer">
-      <textarea id="composerText" placeholder="Scrivi un incarico per la squadra, oppure una direttiva per correggere la rotta…"></textarea>
-      <div class="row">
-        <button class="btn-amber" id="assignBtn">▶ Assegna incarico</button>
-        <button class="btn-cyan" id="nudgeBtn">✉ Invia direttiva</button>
-        <label class="check"><input type="checkbox" id="resetDoc"> Azzera documento</label>
+  <!-- App -->
+  <div id="app" class="app" hidden>
+    <header class="topbar">
+      <div class="brand">
+        <svg viewBox="0 0 32 32" width="22" height="22" aria-hidden="true"><rect x="2" y="2" width="12" height="12" rx="3" fill="#e8a33d"/><rect x="18" y="2" width="12" height="12" rx="3" fill="#2c2e34"/><rect x="2" y="18" width="12" height="12" rx="3" fill="#2c2e34"/><rect x="18" y="18" width="12" height="12" rx="3" fill="#5da97e"/></svg>
+        <span class="brand-name">AI Office</span>
       </div>
-      <div class="hint composer-hint">“Assegna incarico” avvia un nuovo lavoro. “Invia direttiva” parla alla squadra: se sta lavorando, la leggerà al prossimo turno; se è ferma, riprende il lavoro.</div>
-    </div>
-  </section>
-
-  <!-- RIGHT: deliverable -->
-  <section class="col" id="colDoc">
-    <div class="col-head">
-      <h2>📄 Deliverable</h2>
-      <span class="sub">Il documento di lavoro condiviso, aggiornato a ogni turno.</span>
-    </div>
-    <div class="col-body">
-      <div id="docTitle">—</div>
-      <div class="doc-meta" id="docMeta">Nessuna modifica ancora.</div>
-      <div class="doc-tools">
-        <button class="btn-amber" id="copyBtn">Copia Markdown</button>
-        <button class="btn-cyan" id="downloadBtn">Scarica .md</button>
-        <span class="toggle">
-          <button id="viewPreview" class="active">Anteprima</button>
-          <button id="viewRaw">Markdown</button>
-        </span>
+      <div class="topbar-status">
+        <span id="jobStatus" class="status-pill"><span class="dot dot-idle"></span>Idle</span>
+        <span id="turnInfo" class="meta-mono"></span>
+        <span id="providerInfo" class="meta-mono"></span>
       </div>
-      <div id="docView"></div>
-      <pre id="docRaw"></pre>
-    </div>
-  </section>
-</main>
+      <div class="topbar-actions">
+        <button id="settingsBtn" class="btn btn-ghost" type="button">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          Settings
+        </button>
+        <button id="logoutBtn" class="btn btn-icon" type="button" aria-label="Sign out" title="Sign out">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+        </button>
+      </div>
+    </header>
 
-<!-- Agent modal -->
-<div class="overlay" id="agentOverlay">
-  <div class="modal">
-    <h3 id="modalTitle">Agente</h3>
-    <div class="hint">Ruolo, scrivania e istruzioni definiscono rigidamente cosa l'agente può e non può fare.</div>
-    <div class="field"><label>Nome</label><input type="text" id="fName" maxlength="60" placeholder="Es. Prisma"></div>
-    <div class="field"><label>Ruolo</label><input type="text" id="fRole" maxlength="80" placeholder="Es. Copywriter & Editor"></div>
-    <div class="field"><label>Postazione / scrivania</label><input type="text" id="fDesk" maxlength="80" placeholder="Es. Settore Creativo"></div>
-    <div class="field"><div class="row2">
-      <div><label>Avatar (emoji)</label><input type="text" id="fAvatar" maxlength="8" placeholder="🪑"></div>
-      <div><label>Colore</label><input type="color" id="fColor" value="#39d0d8"></div>
-    </div></div>
-    <div class="field"><label>Istruzioni / persona</label>
-      <textarea id="fPersona" rows="6" maxlength="4000" placeholder="Competenze, limiti, stile di lavoro, a chi passare il turno…"></textarea>
-    </div>
-    <div class="actions">
-      <button class="btn-red" id="deleteAgentBtn">Licenzia</button>
-      <span class="spacer"></span>
-      <button id="cancelAgentBtn">Annulla</button>
-      <button class="btn-amber" id="saveAgentBtn">Salva</button>
+    <main class="layout">
+      <!-- Team -->
+      <section class="panel panel-team" aria-labelledby="teamTitle">
+        <div class="panel-head">
+          <h2 id="teamTitle">Team</h2>
+          <span id="teamMeta" class="meta-mono"></span>
+        </div>
+        <div id="floorPlan" class="floor-plan"></div>
+        <div class="panel-foot">
+          <button id="hireBtn" class="btn btn-ghost btn-block" type="button">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            Hire agent
+          </button>
+        </div>
+      </section>
+
+      <!-- Activity -->
+      <section class="panel panel-activity" aria-labelledby="activityTitle">
+        <div class="panel-head">
+          <h2 id="activityTitle">Activity</h2>
+          <span id="activityMeta" class="meta-mono"></span>
+        </div>
+        <div id="jobBar" class="job-bar" hidden>
+          <div class="job-bar-row">
+            <span id="jobTask" class="job-task"></span>
+            <button id="stopBtn" class="btn btn-danger-ghost" type="button">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
+              Stop
+            </button>
+          </div>
+          <div class="progress" role="progressbar" aria-label="Job progress"><div id="progressFill" class="progress-fill"></div></div>
+        </div>
+        <div id="chatLog" class="chat-log" aria-live="polite"></div>
+        <div class="composer">
+          <div class="composer-modes" role="tablist" aria-label="Message type">
+            <button id="modeAssign" class="mode-btn is-active" type="button" role="tab" aria-selected="true">New assignment</button>
+            <button id="modeDirective" class="mode-btn" type="button" role="tab" aria-selected="false">Directive</button>
+          </div>
+          <label class="sr-only" for="composerInput">Message</label>
+          <textarea id="composerInput" rows="3" placeholder="Describe the assignment for the team…"></textarea>
+          <div class="composer-row">
+            <label id="resetDocWrap" class="check-label">
+              <input id="resetDoc" type="checkbox" checked>
+              Start from a clean document
+            </label>
+            <span id="composerHint" class="meta-mono"></span>
+            <button id="sendBtn" class="btn btn-primary" type="button">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+              <span id="sendLabel">Start job</span>
+            </button>
+          </div>
+          <p id="composerError" class="form-error" role="alert"></p>
+        </div>
+      </section>
+
+      <!-- Deliverable -->
+      <section class="panel panel-doc" aria-labelledby="docTitle">
+        <div class="panel-head">
+          <h2 id="docTitle">Deliverable</h2>
+          <div class="doc-tools">
+            <button id="docViewBtn" class="btn btn-icon" type="button" aria-label="Toggle source view" title="Toggle source view">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+            </button>
+            <button id="copyBtn" class="btn btn-icon" type="button" aria-label="Copy Markdown" title="Copy Markdown">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+            </button>
+            <button id="downloadBtn" class="btn btn-icon" type="button" aria-label="Download Markdown" title="Download Markdown">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="doc-meta">
+          <span id="docName" class="doc-name"></span>
+          <span id="docUpdated" class="meta-mono"></span>
+        </div>
+        <article id="docPreview" class="doc-body"></article>
+        <pre id="docSource" class="doc-source" hidden></pre>
+      </section>
+    </main>
+  </div>
+
+  <!-- Agent editor -->
+  <div id="agentModal" class="modal-overlay" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="agentModalTitle">
+      <div class="modal-head">
+        <h3 id="agentModalTitle">Edit agent</h3>
+        <button class="btn btn-icon" type="button" data-close aria-label="Close">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <form id="agentForm" class="modal-body">
+        <div class="form-grid">
+          <div>
+            <label class="field-label" for="agentName">Name</label>
+            <input id="agentName" type="text" maxlength="40" required>
+          </div>
+          <div>
+            <label class="field-label" for="agentColor">Color</label>
+            <input id="agentColor" type="color" value="#e8a33d">
+          </div>
+          <div>
+            <label class="field-label" for="agentRole">Role</label>
+            <input id="agentRole" type="text" maxlength="80" required>
+          </div>
+          <div>
+            <label class="field-label" for="agentDesk">Desk</label>
+            <input id="agentDesk" type="text" maxlength="60">
+          </div>
+        </div>
+        <label class="field-label" for="agentPersona">Persona and responsibilities</label>
+        <textarea id="agentPersona" rows="6" maxlength="4000" required></textarea>
+        <p class="field-hint">The persona defines what this agent does, what it must not do, and when it hands the turn to a colleague.</p>
+        <p id="agentError" class="form-error" role="alert"></p>
+        <div class="modal-foot">
+          <button id="fireBtn" class="btn btn-danger-ghost" type="button">Let go</button>
+          <span class="spacer"></span>
+          <button class="btn btn-ghost" type="button" data-close>Cancel</button>
+          <button class="btn btn-primary" type="submit">Save agent</button>
+        </div>
+      </form>
     </div>
   </div>
-</div>
 
-<div id="toast"></div>
-<noscript><div class="login-note">AI Office richiede JavaScript attivo.</div></noscript>
-<script src="/app.js"></script>
+  <!-- Settings -->
+  <div id="settingsModal" class="modal-overlay" hidden>
+    <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+      <div class="modal-head">
+        <h3 id="settingsTitle">Settings</h3>
+        <button class="btn btn-icon" type="button" data-close aria-label="Close">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <form id="settingsForm" class="modal-body">
+        <h4 class="settings-section">Provider and model</h4>
+        <div class="form-grid">
+          <div>
+            <label class="field-label" for="setProvider">Provider</label>
+            <select id="setProvider"></select>
+          </div>
+          <div>
+            <label class="field-label" for="setModel">Model</label>
+            <input id="setModel" type="text" maxlength="200" spellcheck="false">
+          </div>
+        </div>
+        <p id="modelHint" class="field-hint"></p>
+        <label class="field-label" for="setBaseUrl">Base URL</label>
+        <input id="setBaseUrl" type="url" maxlength="500" spellcheck="false" placeholder="https://api.deepseek.com">
+        <p class="field-hint">OpenAI-compatible endpoint root. The office appends <span class="mono">/chat/completions</span> automatically.</p>
+        <label class="field-label" for="setApiKey">API key</label>
+        <input id="setApiKey" type="password" autocomplete="off" placeholder="Paste a new key to replace the saved one">
+        <p id="apiKeyHint" class="field-hint"></p>
+        <label class="check-label">
+          <input id="setClearKey" type="checkbox">
+          Remove the saved key (fall back to the environment key)
+        </label>
+        <div class="test-row">
+          <button id="testBtn" class="btn btn-ghost" type="button">Test connection</button>
+          <span id="testResult" class="test-result" role="status"></span>
+        </div>
+
+        <h4 class="settings-section">Generation</h4>
+        <div class="form-grid">
+          <div>
+            <label class="field-label" for="setThinking">Thinking mode</label>
+            <select id="setThinking">
+              <option value="">Provider default</option>
+              <option value="enabled">Enabled</option>
+              <option value="disabled">Disabled (faster, cheaper)</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="setEffort">Reasoning effort</label>
+            <select id="setEffort">
+              <option value="">Provider default</option>
+              <option value="low">Low</option>
+              <option value="high">High</option>
+              <option value="max">Max</option>
+            </select>
+          </div>
+        </div>
+        <label class="field-label" for="setTemperature">Temperature <span id="tempValue" class="mono"></span></label>
+        <input id="setTemperature" type="range" min="0" max="2" step="0.1">
+        <p class="field-hint">Lower is more focused and repeatable, higher is more varied. 0.6 is a good default for office work.</p>
+
+        <h4 class="settings-section">Office behavior</h4>
+        <div class="form-grid">
+          <div>
+            <label class="field-label" for="setMaxTurns">Max turns per job</label>
+            <input id="setMaxTurns" type="number" min="1" max="50" step="1">
+          </div>
+          <div>
+            <label class="field-label" for="setPause">Pause between turns (ms)</label>
+            <input id="setPause" type="number" min="0" max="30000" step="100">
+          </div>
+        </div>
+        <p class="field-hint">Settings are saved on the server and override environment defaults. The API key is stored server-side and never sent back to the browser.</p>
+        <p id="settingsError" class="form-error" role="alert"></p>
+        <div class="modal-foot">
+          <span class="spacer"></span>
+          <button class="btn btn-ghost" type="button" data-close>Cancel</button>
+          <button class="btn btn-primary" type="submit">Save settings</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+
+  <script src="/app.js"></script>
 </body>
 </html>

@@ -1,24 +1,32 @@
 "use strict";
 
-// ---------- Auth (HttpOnly session cookie, no token in JS storage) ----------
-let authenticated = false;
-let pollTimer = null;
+// AI Office frontend. Session-cookie auth: the admin token is only ever
+// typed into the login form and exchanged for an HttpOnly cookie.
 
-async function api(path, options = {}){
+const $ = (id) => document.getElementById(id);
+
+let state = null;
+let pollTimer = null;
+let composerMode = "assign"; // assign | directive
+let docSourceMode = false;
+let editingAgentId = null;
+let settingsCache = null;
+let lastMessageCount = 0;
+let stickToBottom = true;
+
+// ---------- API ----------
+async function api(path, options = {}) {
   const res = await fetch(path, {
     credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
     ...options,
-    headers: {
-      "Content-Type": "application/json",
-      ...(options.headers || {}),
-    },
   });
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && path !== "/api/login") {
-    showLogin("Sessione scaduta: accedi di nuovo.");
+    showLogin("Session expired. Sign in again.");
   }
   if (!res.ok) {
-    const err = new Error(data.error || ("Errore HTTP " + res.status));
+    const err = new Error(data.error || "HTTP error " + res.status);
     err.status = res.status;
     err.data = data;
     throw err;
@@ -26,402 +34,714 @@ async function api(path, options = {}){
   return data;
 }
 
-function showLogin(message){
-  authenticated = false;
-  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-  $("loginScreen").classList.add("open");
-  $("loginError").textContent = message || "";
-  $("loginToken").value = "";
+// ---------- Auth ----------
+function showLogin(message = "") {
+  $("app").hidden = true;
+  $("loginScreen").hidden = false;
+  $("loginError").textContent = message;
+  stopPolling();
   setTimeout(() => $("loginToken").focus(), 50);
 }
 
-function hideLogin(){
-  $("loginScreen").classList.remove("open");
-  $("loginError").textContent = "";
+function showApp() {
+  $("loginScreen").hidden = true;
+  $("app").hidden = false;
 }
 
-async function enterOffice(){
-  authenticated = true;
-  hideLogin();
-  await refresh();
-  if (!pollTimer) pollTimer = setInterval(refresh, 2000);
-}
-
-async function doLogin(){
-  const token = $("loginToken").value.trim();
-  if (!token) { $("loginError").textContent = "Inserisci il token di accesso."; return; }
-  $("loginBtn").disabled = true;
+async function boot() {
   try {
-    await api("/api/login", { method: "POST", body: JSON.stringify({ token }) });
-    $("loginToken").value = "";
-    await enterOffice();
-    toast("Benvenuto in ufficio, capo.");
-  } catch (err) {
-    if (err.status === 503) {
-      $("loginError").textContent =
-        "Il server non ha ADMIN_TOKEN configurato: impostalo su Homedroid e riavvia il deployment.";
-    } else if (err.status === 429) {
-      const mins = Math.max(1, Math.ceil((err.data?.retryAfterSeconds || 600) / 60));
-      $("loginError").textContent =
-        `Troppi tentativi sbagliati: riprova tra ${mins} min, oppure riavvia il deployment per azzerare il blocco.`;
-    } else if (err.status === 401) {
-      $("loginError").textContent =
-        "Token non valido: controlla che sia identico a quello su Homedroid (niente virgolette) e di aver riavviato il deployment dopo averlo impostato.";
-    } else {
-      $("loginError").textContent = err.message;
-    }
-    const card = $("loginCard");
-    card.classList.remove("shake");
-    void card.offsetWidth;
-    card.classList.add("shake");
-  } finally {
-    $("loginBtn").disabled = false;
+    await api("/api/session");
+    showApp();
+    await refresh();
+    startPolling();
+  } catch {
+    showLogin();
   }
 }
 
-async function doLogout(){
-  try { await api("/api/logout", { method: "POST", body: "{}" }); } catch { /* session may already be gone */ }
-  showLogin("Sei uscito dall'ufficio. A presto!");
+$("loginForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const token = $("loginToken").value.trim();
+  if (!token) return;
+  $("loginBtn").disabled = true;
+  $("loginError").textContent = "";
+  try {
+    await api("/api/login", {
+      method: "POST",
+      body: JSON.stringify({ token }),
+    });
+    $("loginToken").value = "";
+    showApp();
+    await refresh();
+    startPolling();
+  } catch (err) {
+    if (err.status === 503) {
+      $("loginError").textContent =
+        "The server has no ADMIN_TOKEN configured. Set it on the host and restart the deployment.";
+    } else if (err.status === 429) {
+      const mins = Math.max(1, Math.ceil((err.data?.retryAfterSeconds || 600) / 60));
+      $("loginError").textContent =
+        `Too many failed attempts. Try again in ${mins} min, or restart the deployment to clear the block.`;
+    } else if (err.status === 401) {
+      $("loginError").textContent =
+        "Invalid token. Check it matches the host exactly (no quotes) and that the deployment was restarted after setting it.";
+    } else {
+      $("loginError").textContent = err.message;
+    }
+  } finally {
+    $("loginBtn").disabled = false;
+  }
+});
+
+$("logoutBtn").addEventListener("click", async () => {
+  try {
+    await api("/api/logout", { method: "POST", body: "{}" });
+  } catch { /* session may already be gone */ }
+  showLogin();
+});
+
+// ---------- Polling ----------
+function startPolling() {
+  stopPolling();
+  pollTimer = setInterval(refresh, 2000);
+}
+function stopPolling() {
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = null;
 }
 
-// ---------- Helpers ----------
-const $ = (id) => document.getElementById(id);
-function esc(s){
-  return String(s ?? "")
-    .replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")
-    .replace(/"/g,"&quot;").replace(/'/g,"&#39;");
+async function refresh() {
+  try {
+    state = await api("/api/state");
+    render();
+  } catch {
+    // 401 is handled inside api(); transient errors just retry next tick.
+  }
 }
-function fmtTime(iso){
-  if (!iso) return "";
-  try { return new Date(iso).toLocaleString("it-IT", {day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"}); }
-  catch { return iso; }
+
+// ---------- Rendering ----------
+function initials(name) {
+  const parts = String(name || "?").trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "?";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[1][0]).toUpperCase();
 }
+
+function monogramEl(agent, sizeClass = "") {
+  const el = document.createElement("span");
+  el.className = "monogram " + sizeClass;
+  el.textContent = initials(agent?.name);
+  const color = agent?.color || "#8a8f98";
+  el.style.backgroundColor = color + "26"; // ~15% alpha
+  el.style.color = color;
+  el.setAttribute("aria-hidden", "true");
+  return el;
+}
+
+function fmtTime(ts) {
+  if (!ts) return "";
+  const d = new Date(ts);
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+const STATUS_LABELS = {
+  idle: "Idle",
+  running: "Working",
+  completed: "Completed",
+  stopped: "Stopped",
+  error: "Error",
+  max_turns: "Turn limit reached",
+};
+
+function render() {
+  if (!state) return;
+  const { job, config } = state;
+
+  // Top bar
+  const pill = $("jobStatus");
+  pill.replaceChildren();
+  const dot = document.createElement("span");
+  dot.className =
+    "dot " +
+    (job.running
+      ? "dot-running"
+      : job.status === "completed"
+        ? "dot-done"
+        : job.status === "error"
+          ? "dot-error"
+          : "dot-idle");
+  pill.append(dot, document.createTextNode(STATUS_LABELS[job.status] || job.status));
+  $("turnInfo").textContent = job.turn ? `Turn ${job.turn}/${job.maxTurns}` : "";
+  $("providerInfo").textContent = config.hasApiKey
+    ? `${config.providerLabel} · ${config.model}`
+    : "No API key — open Settings";
+
+  // Job bar
+  $("jobBar").hidden = !job.running && job.status === "idle";
+  $("jobTask").textContent = job.task || "";
+  $("stopBtn").hidden = !job.running;
+  const pct = job.maxTurns ? Math.min(100, (job.turn / job.maxTurns) * 100) : 0;
+  $("progressFill").style.width = pct + "%";
+
+  renderTeam();
+  renderChat();
+  renderDoc();
+  updateComposer();
+}
+
+function renderTeam() {
+  const wrap = $("floorPlan");
+  wrap.replaceChildren();
+  const workingId = state.job.workingAgentId;
+  $("teamMeta").textContent = `${state.agents.length} agents`;
+
+  for (const agent of state.agents) {
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "desk-card" + (agent.id === workingId ? " is-working" : "");
+    card.setAttribute("aria-label", `Edit ${agent.name}`);
+
+    const main = document.createElement("div");
+    main.className = "desk-main";
+
+    const top = document.createElement("div");
+    top.className = "desk-top";
+    const name = document.createElement("span");
+    name.className = "desk-name";
+    name.textContent = agent.name;
+    top.append(name);
+
+    const role = document.createElement("div");
+    role.className = "desk-role";
+    role.textContent = agent.role;
+
+    const place = document.createElement("div");
+    place.className = "desk-place";
+    place.textContent = agent.desk || "";
+
+    const status = document.createElement("div");
+    status.className = "desk-status";
+    const dot = document.createElement("span");
+    dot.className = "dot " + (agent.id === workingId ? "dot-running" : "dot-idle");
+    const statusText = document.createElement("span");
+    statusText.className = "desk-status-text";
+    statusText.textContent =
+      agent.id === workingId ? "Working…" : agent.desk_status || "Waiting";
+    status.append(dot, statusText);
+    if (agent.id === workingId) {
+      const turn = document.createElement("span");
+      turn.className = "meta-mono desk-turn";
+      turn.textContent = `turn ${state.job.turn}`;
+      status.append(turn);
+    }
+
+    main.append(top, role, place, status);
+    card.append(monogramEl(agent), main);
+    card.addEventListener("click", () => openAgentEditor(agent));
+    wrap.append(card);
+  }
+}
+
+function renderChat() {
+  const log = $("chatLog");
+  const atBottom =
+    log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  stickToBottom = atBottom || state.messages.length !== lastMessageCount;
+
+  log.replaceChildren();
+  const byId = new Map(state.agents.map((a) => [a.id, a]));
+
+  for (const msg of state.messages) {
+    if (msg.type === "system") {
+      const el = document.createElement("div");
+      el.className = "msg msg-system";
+      const text = document.createElement("div");
+      text.className = "msg-text";
+      text.textContent = msg.text;
+      el.append(text);
+      log.append(el);
+      continue;
+    }
+
+    const el = document.createElement("div");
+    el.className = "msg" + (msg.type === "boss" ? " msg-boss" : "");
+
+    if (msg.type === "boss") {
+      const mono = document.createElement("span");
+      mono.className = "monogram";
+      mono.textContent = "You".slice(0, 2).toUpperCase();
+      mono.setAttribute("aria-hidden", "true");
+      el.append(mono);
+    } else {
+      el.append(monogramEl(byId.get(msg.agentId) || { name: msg.agentName || "?" }));
+    }
+
+    const body = document.createElement("div");
+    body.className = "msg-body";
+    const head = document.createElement("div");
+    head.className = "msg-head";
+    const name = document.createElement("span");
+    name.className = "msg-name";
+    name.textContent =
+      msg.type === "boss" ? "You" : msg.agentName || byId.get(msg.agentId)?.name || "Agent";
+    const time = document.createElement("span");
+    time.className = "msg-time";
+    time.textContent = fmtTime(msg.ts);
+    head.append(name, time);
+    const text = document.createElement("div");
+    text.className = "msg-text";
+    text.textContent = msg.text;
+    body.append(head, text);
+    el.append(body);
+    log.append(el);
+  }
+
+  $("activityMeta").textContent = `${state.messages.length} messages`;
+  if (stickToBottom) log.scrollTop = log.scrollHeight;
+  lastMessageCount = state.messages.length;
+}
+
+function renderDoc() {
+  const doc = state.deliverable;
+  $("docName").textContent = doc.title || "Deliverable";
+  const by = doc.updatedBy
+    ? state.agents.find((a) => a.id === doc.updatedBy)?.name || doc.updatedBy
+    : "";
+  $("docUpdated").textContent = doc.updatedAt
+    ? `${by ? by + " · " : ""}${fmtTime(doc.updatedAt)}`
+    : "";
+  if (docSourceMode) {
+    $("docSource").textContent = doc.content || "";
+  } else {
+    $("docPreview").innerHTML = renderMarkdown(doc.content || "");
+  }
+}
+
+// ---------- Composer ----------
+function setMode(mode) {
+  composerMode = mode;
+  $("modeAssign").classList.toggle("is-active", mode === "assign");
+  $("modeDirective").classList.toggle("is-active", mode === "directive");
+  $("modeAssign").setAttribute("aria-selected", String(mode === "assign"));
+  $("modeDirective").setAttribute("aria-selected", String(mode === "directive"));
+  $("resetDocWrap").hidden = mode !== "assign";
+  $("composerInput").placeholder =
+    mode === "assign"
+      ? "Describe the assignment for the team…"
+      : "Send a directive: steer the work, or resume it…";
+  $("sendLabel").textContent = mode === "assign" ? "Start job" : "Send directive";
+}
+
+$("modeAssign").addEventListener("click", () => setMode("assign"));
+$("modeDirective").addEventListener("click", () => setMode("directive"));
+
+function updateComposer() {
+  if (!state) return;
+  const running = state.job.running;
+  $("composerHint").textContent = running
+    ? "The team is working. A directive will be read next turn."
+    : state.config.hasApiKey
+      ? ""
+      : "Add an API key in Settings to start a job.";
+}
+
+$("sendBtn").addEventListener("click", async () => {
+  const text = $("composerInput").value.trim();
+  $("composerError").textContent = "";
+  if (!text) {
+    $("composerError").textContent = "Write something first.";
+    return;
+  }
+  $("sendBtn").disabled = true;
+  try {
+    if (composerMode === "assign") {
+      await api("/api/jobs", {
+        method: "POST",
+        body: JSON.stringify({ task: text, resetDocument: $("resetDoc").checked }),
+      });
+    } else {
+      await api("/api/jobs/nudge", {
+        method: "POST",
+        body: JSON.stringify({ message: text }),
+      });
+    }
+    $("composerInput").value = "";
+    await refresh();
+  } catch (err) {
+    $("composerError").textContent = err.message;
+  } finally {
+    $("sendBtn").disabled = false;
+  }
+});
+
+$("composerInput").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+    event.preventDefault();
+    $("sendBtn").click();
+  }
+});
+
+$("stopBtn").addEventListener("click", async () => {
+  $("stopBtn").disabled = true;
+  try {
+    await api("/api/jobs/stop", { method: "POST", body: "{}" });
+    await refresh();
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    $("stopBtn").disabled = false;
+  }
+});
+
+// ---------- Deliverable tools ----------
+$("docViewBtn").addEventListener("click", () => {
+  docSourceMode = !docSourceMode;
+  $("docPreview").hidden = docSourceMode;
+  $("docSource").hidden = !docSourceMode;
+  $("docViewBtn").classList.toggle("is-active", docSourceMode);
+  renderDoc();
+});
+
+$("copyBtn").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(state.deliverable.content || "");
+    toast("Markdown copied");
+  } catch {
+    toast("Copy failed: clipboard unavailable");
+  }
+});
+
+$("downloadBtn").addEventListener("click", () => {
+  const name =
+    (state.deliverable.title || "deliverable")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "") || "deliverable";
+  const blob = new Blob([state.deliverable.content || ""], { type: "text/markdown" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name + ".md";
+  a.click();
+  URL.revokeObjectURL(url);
+});
+
+// ---------- Agent editor ----------
+function openModal(id) {
+  $(id).hidden = false;
+}
+function closeModal(el) {
+  el.closest(".modal-overlay").hidden = true;
+}
+document.querySelectorAll("[data-close]").forEach((btn) => {
+  btn.addEventListener("click", () => closeModal(btn));
+});
+document.querySelectorAll(".modal-overlay").forEach((overlay) => {
+  overlay.addEventListener("click", (event) => {
+    if (event.target === overlay) overlay.hidden = true;
+  });
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    document.querySelectorAll(".modal-overlay").forEach((o) => (o.hidden = true));
+  }
+});
+
+function openAgentEditor(agent) {
+  editingAgentId = agent ? agent.id : null;
+  $("agentModalTitle").textContent = agent ? `Edit ${agent.name}` : "Hire agent";
+  $("agentName").value = agent?.name || "";
+  $("agentRole").value = agent?.role || "";
+  $("agentDesk").value = agent?.desk || "";
+  $("agentColor").value = agent?.color || "#e8a33d";
+  $("agentPersona").value = agent?.persona || "";
+  $("agentError").textContent = "";
+  $("fireBtn").hidden = !agent;
+  openModal("agentModal");
+  setTimeout(() => $("agentName").focus(), 50);
+}
+
+$("hireBtn").addEventListener("click", () => openAgentEditor(null));
+
+$("agentForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const payload = {
+    name: $("agentName").value.trim(),
+    role: $("agentRole").value.trim(),
+    desk: $("agentDesk").value.trim(),
+    color: $("agentColor").value,
+    persona: $("agentPersona").value.trim(),
+  };
+  try {
+    if (editingAgentId) {
+      await api(`/api/agents/${editingAgentId}`, {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      });
+    } else {
+      await api("/api/agents", { method: "POST", body: JSON.stringify(payload) });
+    }
+    $("agentModal").hidden = true;
+    await refresh();
+  } catch (err) {
+    $("agentError").textContent = err.message;
+  }
+});
+
+$("fireBtn").addEventListener("click", async () => {
+  if (!editingAgentId) return;
+  const agent = state.agents.find((a) => a.id === editingAgentId);
+  if (!confirm(`Let ${agent?.name || "this agent"} go? The desk will be freed.`)) return;
+  try {
+    await api(`/api/agents/${editingAgentId}`, { method: "DELETE" });
+    $("agentModal").hidden = true;
+    await refresh();
+  } catch (err) {
+    $("agentError").textContent = err.message;
+  }
+});
+
+// ---------- Settings ----------
+$("settingsBtn").addEventListener("click", async () => {
+  try {
+    const { settings } = await api("/api/settings");
+    settingsCache = settings;
+    fillSettings(settings);
+    $("settingsError").textContent = "";
+    $("testResult").textContent = "";
+    openModal("settingsModal");
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
+function fillSettings(s) {
+  const select = $("setProvider");
+  select.replaceChildren();
+  for (const p of s.providers) {
+    const opt = document.createElement("option");
+    opt.value = p.id;
+    opt.textContent = p.label;
+    select.append(opt);
+  }
+  select.value = s.provider;
+  $("setModel").value = s.model;
+  $("setBaseUrl").value = s.baseUrl;
+  $("setApiKey").value = "";
+  $("setClearKey").checked = false;
+  $("apiKeyHint").textContent = s.hasApiKey
+    ? `Saved key: ${s.apiKeyMasked}. Leave the field empty to keep it.`
+    : "No key saved yet. Paste one to enable jobs.";
+  $("setThinking").value = s.thinking;
+  $("setEffort").value = s.reasoningEffort;
+  $("setTemperature").value = s.temperature;
+  $("tempValue").textContent = Number(s.temperature).toFixed(1);
+  $("setMaxTurns").value = s.maxTurns;
+  $("setPause").value = s.turnPauseMs;
+  updateProviderHint();
+}
+
+function updateProviderHint() {
+  const p = settingsCache?.providers.find((x) => x.id === $("setProvider").value);
+  $("modelHint").textContent = p ? p.modelHint : "";
+}
+
+$("setProvider").addEventListener("change", () => {
+  const p = settingsCache?.providers.find((x) => x.id === $("setProvider").value);
+  if (!p) return;
+  // Prefill preset defaults when switching provider.
+  if (p.baseUrl) $("setBaseUrl").value = p.baseUrl;
+  if (p.defaultModel) $("setModel").value = p.defaultModel;
+  updateProviderHint();
+});
+
+$("setTemperature").addEventListener("input", () => {
+  $("tempValue").textContent = Number($("setTemperature").value).toFixed(1);
+});
+
+function collectSettings() {
+  return {
+    provider: $("setProvider").value,
+    model: $("setModel").value.trim(),
+    baseUrl: $("setBaseUrl").value.trim(),
+    apiKey: $("setApiKey").value.trim(),
+    clearApiKey: $("setClearKey").checked,
+    thinking: $("setThinking").value,
+    reasoningEffort: $("setEffort").value,
+    temperature: Number($("setTemperature").value),
+    maxTurns: Number($("setMaxTurns").value),
+    turnPauseMs: Number($("setPause").value),
+  };
+}
+
+$("testBtn").addEventListener("click", async () => {
+  const result = $("testResult");
+  result.className = "test-result";
+  result.textContent = "Testing…";
+  $("testBtn").disabled = true;
+  try {
+    const data = await api("/api/settings/test", {
+      method: "POST",
+      body: JSON.stringify(collectSettings()),
+    });
+    result.className = "test-result is-ok";
+    result.textContent =
+      data.modelFound === false
+        ? `Connected, but model "${data.model}" was not in the provider list (${data.modelsCount} models). Check the model id.`
+        : `Connected. Model "${data.model}" is available.`;
+  } catch (err) {
+    result.className = "test-result is-error";
+    result.textContent = err.message;
+  } finally {
+    $("testBtn").disabled = false;
+  }
+});
+
+$("settingsForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  $("settingsError").textContent = "";
+  try {
+    const { settings } = await api("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify(collectSettings()),
+    });
+    settingsCache = settings;
+    $("settingsModal").hidden = true;
+    toast("Settings saved");
+    await refresh();
+  } catch (err) {
+    $("settingsError").textContent = err.message;
+  }
+});
+
+// ---------- Toast ----------
 let toastTimer = null;
-function toast(msg, isError=false){
+function toast(message) {
   const el = $("toast");
-  el.textContent = msg;
-  el.className = "show" + (isError ? " error" : "");
+  el.textContent = message;
+  el.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(()=>{ el.className=""; }, 3600);
+  toastTimer = setTimeout(() => (el.hidden = true), 2600);
 }
 
-// ---------- Minimal safe Markdown renderer ----------
-function renderInline(s){
-  let out = esc(s);
+// ---------- Minimal Markdown renderer (escape first, then format) ----------
+function escapeHtml(text) {
+  return String(text)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function inlineMd(text) {
+  let out = escapeHtml(text);
   out = out.replace(/`([^`]+)`/g, "<code>$1</code>");
   out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   out = out.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
-  out = out.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  out = out.replace(
+    /\[([^\]]+)\]\((https?:[^)\s]+)\)/g,
+    '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
+  );
   return out;
 }
-function renderMarkdown(md){
-  const lines = String(md || "").split(/\r?\n/);
+
+function renderMarkdown(md) {
+  const lines = String(md || "").split("\n");
   const html = [];
-  let inCode = false, codeBuf = [];
+  let inCode = false;
+  let codeBuf = [];
   let listType = null;
   let tableBuf = [];
 
-  function closeList(){ if (listType){ html.push(listType === "ul" ? "</ul>" : "</ol>"); listType = null; } }
-  function flushTable(){
-    if (!tableBuf.length) return;
-    const rows = tableBuf.filter(r => !/^\s*\|?[\s:|-]+\|?\s*$/.test(r));
-    if (rows.length){
+  function flushList() {
+    if (listType) {
+      html.push(`</${listType}>`);
+      listType = null;
+    }
+  }
+  function flushTable() {
+    if (tableBuf.length === 0) return;
+    const rows = tableBuf
+      .filter((r) => !/^\s*\|?[\s:|-]+\|?\s*$/.test(r))
+      .map((r) =>
+        r.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim())
+      );
+    if (rows.length) {
       html.push("<table>");
-      rows.forEach((r, i)=>{
-        const cells = r.trim().replace(/^\||\|$/g,"").split("|").map(c=>c.trim());
+      rows.forEach((cells, i) => {
         const tag = i === 0 ? "th" : "td";
-        html.push("<tr>" + cells.map(c=>`<${tag}>${renderInline(c)}</${tag}>`).join("") + "</tr>");
+        html.push(
+          "<tr>" + cells.map((c) => `<${tag}>${inlineMd(c)}</${tag}>`).join("") + "</tr>"
+        );
       });
       html.push("</table>");
     }
     tableBuf = [];
   }
 
-  for (const line of lines){
-    if (/^\s*```/.test(line)){
-      if (inCode){ html.push("<pre><code>" + esc(codeBuf.join("\n")) + "</code></pre>"); codeBuf=[]; inCode=false; }
-      else { closeList(); flushTable(); inCode=true; }
+  for (const line of lines) {
+    if (/^```/.test(line.trim())) {
+      if (inCode) {
+        html.push("<pre><code>" + escapeHtml(codeBuf.join("\n")) + "</code></pre>");
+        codeBuf = [];
+        inCode = false;
+      } else {
+        flushList();
+        flushTable();
+        inCode = true;
+      }
       continue;
     }
-    if (inCode){ codeBuf.push(line); continue; }
-    if (/^\s*\|.*\|\s*$/.test(line)){ closeList(); tableBuf.push(line); continue; }
+    if (inCode) {
+      codeBuf.push(line);
+      continue;
+    }
+
+    if (/^\s*\|.*\|\s*$/.test(line)) {
+      flushList();
+      tableBuf.push(line);
+      continue;
+    }
     flushTable();
 
-    const h = line.match(/^(#{1,6})\s+(.*)$/);
-    if (h){ closeList(); const lvl = h[1].length; html.push(`<h${lvl}>${renderInline(h[2])}</h${lvl}>`); continue; }
-    if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(line)){ closeList(); html.push("<hr>"); continue; }
-    const bq = line.match(/^\s*>\s?(.*)$/);
-    if (bq){ closeList(); html.push(`<blockquote>${renderInline(bq[1])}</blockquote>`); continue; }
-    const ul = line.match(/^\s*[-*+]\s+(.*)$/);
-    if (ul){ if (listType !== "ul"){ closeList(); html.push("<ul>"); listType="ul"; } html.push(`<li>${renderInline(ul[1])}</li>`); continue; }
+    const heading = line.match(/^(#{1,6})\s+(.*)$/);
+    if (heading) {
+      flushList();
+      const level = heading[1].length;
+      html.push(`<h${level}>${inlineMd(heading[2])}</h${level}>`);
+      continue;
+    }
+    if (/^\s*(-{3,}|\*{3,})\s*$/.test(line)) {
+      flushList();
+      html.push("<hr>");
+      continue;
+    }
+    if (/^\s*>\s?/.test(line)) {
+      flushList();
+      html.push("<blockquote>" + inlineMd(line.replace(/^\s*>\s?/, "")) + "</blockquote>");
+      continue;
+    }
+    const ul = line.match(/^\s*[-*]\s+(.*)$/);
     const ol = line.match(/^\s*\d+[.)]\s+(.*)$/);
-    if (ol){ if (listType !== "ol"){ closeList(); html.push("<ol>"); listType="ol"; } html.push(`<li>${renderInline(ol[1])}</li>`); continue; }
-    closeList();
-    if (line.trim()) html.push(`<p>${renderInline(line)}</p>`);
+    if (ul || ol) {
+      const type = ul ? "ul" : "ol";
+      if (listType !== type) {
+        flushList();
+        html.push(`<${type}>`);
+        listType = type;
+      }
+      html.push("<li>" + inlineMd((ul || ol)[1]) + "</li>");
+      continue;
+    }
+    flushList();
+    if (line.trim()) html.push("<p>" + inlineMd(line) + "</p>");
   }
-  if (inCode) html.push("<pre><code>" + esc(codeBuf.join("\n")) + "</code></pre>");
-  closeList(); flushTable();
+  flushList();
+  flushTable();
+  if (inCode) html.push("<pre><code>" + escapeHtml(codeBuf.join("\n")) + "</code></pre>");
   return html.join("\n");
 }
 
-// ---------- State rendering ----------
-let currentState = null;
-let showRaw = false;
-let lastChatSignature = "";
-
-const STATUS_LABELS = {
-  idle:"in attesa", running:"al lavoro", completed:"completato",
-  stopped:"interrotto", error:"errore", max_turns:"limite turni",
-};
-
-function renderDesks(state){
-  const workingId = state.job.workingAgentId;
-  const nextId = state.job.running ? state.job.currentAgentId : null;
-  $("desks").innerHTML = state.agents.map(a => `
-    <div class="desk ${a.id === workingId ? "working" : ""} ${a.id === nextId && a.id !== workingId ? "next" : ""}"
-         data-agent="${esc(a.id)}" data-color="${esc(a.color)}" title="Clicca per modificare">
-      <span class="badge">AL LAVORO</span>
-      <div class="avatar">${esc(a.avatar || "🪑")}</div>
-      <div class="name">${esc(a.name)}</div>
-      <div class="role">${esc(a.role)}</div>
-      <div class="place">📍 ${esc(a.desk)}</div>
-      <div class="status">${esc(a.desk_status || "In attesa")}</div>
-      <div class="next-tag">▸ PROSSIMO TURNO</div>
-    </div>`).join("");
-  document.querySelectorAll(".desk").forEach(el => {
-    // Colors are applied via CSSOM so the strict CSP needs no unsafe-inline.
-    if (/^#[0-9a-fA-F]{3,8}$/.test(el.dataset.color || "")) {
-      el.style.borderTopColor = el.dataset.color;
-    }
-    el.addEventListener("click", () => openAgentModal(el.dataset.agent));
-  });
-}
-
-function renderChat(state){
-  const signature = state.messages.map(m => m.id).join(",");
-  if (signature === lastChatSignature) return;
-  const wrap = $("chatWrap");
-  const nearBottom = wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 140;
-  lastChatSignature = signature;
-
-  $("chat").innerHTML = state.messages.map(m => {
-    if (m.type === "system") {
-      return `<div class="msg system"><div class="text">${esc(m.text)}</div><div class="when">${fmtTime(m.ts)}</div></div>`;
-    }
-    if (m.type === "boss") {
-      return `<div class="msg boss"><div class="meta"><span class="who">👑 Capo (tu)</span><span class="when">${fmtTime(m.ts)}</span></div><div class="text">${esc(m.text)}</div></div>`;
-    }
-    const color = esc(m.color || "#39d0d8");
-    return `<div class="msg agent" data-color="${color}">
-      <div class="meta"><span class="who">${esc(m.avatar || "")} ${esc(m.agentName || m.agentId || "Agente")}</span><span class="when">${fmtTime(m.ts)}</span></div>
-      ${m.deskStatus ? `<div class="deskline">alla scrivania: ${esc(m.deskStatus)}</div>` : ""}
-      <div class="text">${esc(m.text)}</div></div>`;
-  }).join("");
-
-  document.querySelectorAll(".msg.agent").forEach(el => {
-    if (/^#[0-9a-fA-F]{3,8}$/.test(el.dataset.color || "")) {
-      el.style.borderLeftColor = el.dataset.color;
-      const who = el.querySelector(".who");
-      if (who) who.style.color = el.dataset.color;
-    }
-  });
-
-  if (nearBottom) wrap.scrollTop = wrap.scrollHeight;
-}
-
-function renderDoc(state){
-  const d = state.deliverable;
-  $("docTitle").textContent = d.title || "Documento senza titolo";
-  $("docMeta").textContent = d.updatedAt
-    ? `Ultima modifica di ${d.updatedBy || "—"} · ${fmtTime(d.updatedAt)}`
-    : "Nessuna modifica ancora.";
-  $("docView").innerHTML = renderMarkdown(d.content || "");
-  $("docRaw").textContent = d.content || "";
-  $("docView").style.display = showRaw ? "none" : "block";
-  $("docRaw").style.display = showRaw ? "block" : "none";
-  $("viewPreview").classList.toggle("active", !showRaw);
-  $("viewRaw").classList.toggle("active", showRaw);
-}
-
-function render(state){
-  currentState = state;
-  $("jobStatus").textContent = STATUS_LABELS[state.job.status] || state.job.status;
-  $("turnInfo").textContent = `${state.job.turn}/${state.job.maxTurns}`;
-  $("modelInfo").textContent = state.config.model;
-  $("apiWarn").style.display = state.config.hasApiKey ? "none" : "block";
-  $("stopBtn").disabled = !state.job.running;
-  $("assignBtn").disabled = state.job.running;
-  const dot = $("connDot");
-  dot.className = "dot " + (state.job.running ? "work" : "on");
-  $("connText").textContent = state.job.running ? "ufficio al lavoro" : "connesso";
-  renderDesks(state);
-  renderChat(state);
-  renderDoc(state);
-}
-
-async function refresh(){
-  try {
-    const state = await api("/api/state");
-    render(state);
-  } catch (err) {
-    $("connDot").className = "dot";
-    $("connText").textContent = "disconnesso";
-    if (authenticated && !refresh.warned) { toast(err.message, true); refresh.warned = true; setTimeout(()=>refresh.warned=false, 15000); }
-  }
-}
-
-// ---------- Actions ----------
-$("assignBtn").addEventListener("click", async () => {
-  const task = $("composerText").value.trim();
-  if (!task) return toast("Scrivi prima l'incarico per la squadra.", true);
-  try {
-    const data = await api("/api/jobs", {
-      method: "POST",
-      body: JSON.stringify({ task, resetDocument: $("resetDoc").checked }),
-    });
-    $("composerText").value = "";
-    render(data.state);
-    toast("Incarico assegnato: la squadra è al lavoro.");
-  } catch (err) { toast(err.message, true); }
-});
-
-$("nudgeBtn").addEventListener("click", async () => {
-  const message = $("composerText").value.trim();
-  if (!message) return toast("Scrivi prima la direttiva.", true);
-  try {
-    const data = await api("/api/jobs/nudge", {
-      method: "POST",
-      body: JSON.stringify({ message }),
-    });
-    $("composerText").value = "";
-    render(data.state);
-    toast(data.resumed ? "Direttiva inviata: l'ufficio ha ripreso il lavoro." : "Direttiva registrata: sarà letta al prossimo turno.");
-  } catch (err) { toast(err.message, true); }
-});
-
-$("composerText").addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-    e.preventDefault();
-    (currentState && currentState.job.running ? $("nudgeBtn") : $("assignBtn")).click();
-  }
-});
-
-$("stopBtn").addEventListener("click", async () => {
-  try {
-    const data = await api("/api/jobs/stop", { method: "POST", body: "{}" });
-    render(data.state);
-    toast("Stop inviato: il ciclo si interrompe subito.");
-  } catch (err) { toast(err.message, true); }
-});
-
-$("resetBtn").addEventListener("click", async () => {
-  if (!confirm("Azzerare chat, documento e incarico corrente? La squadra resta.")) return;
-  try {
-    const data = await api("/api/reset", { method: "POST", body: "{}" });
-    lastChatSignature = "";
-    render(data.state);
-    toast("Ufficio azzerato.");
-  } catch (err) { toast(err.message, true); }
-});
-
-$("copyBtn").addEventListener("click", async () => {
-  if (!currentState) return;
-  try {
-    await navigator.clipboard.writeText(currentState.deliverable.content || "");
-    toast("Markdown copiato negli appunti.");
-  } catch {
-    toast("Copia non riuscita: usa la vista Markdown e copia manualmente.", true);
-  }
-});
-
-$("downloadBtn").addEventListener("click", () => {
-  if (!currentState) return;
-  const d = currentState.deliverable;
-  const slug = (d.title || "deliverable").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g,"").replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"") || "deliverable";
-  const blob = new Blob([d.content || ""], { type: "text/markdown;charset=utf-8" });
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = slug + ".md";
-  a.click();
-  URL.revokeObjectURL(a.href);
-});
-
-$("viewPreview").addEventListener("click", () => { showRaw = false; if (currentState) renderDoc(currentState); });
-$("viewRaw").addEventListener("click", () => { showRaw = true; if (currentState) renderDoc(currentState); });
-
-// ---------- Agent modal ----------
-let editingAgentId = null;
-
-function openAgentModal(agentId){
-  editingAgentId = agentId || null;
-  const agent = agentId && currentState ? currentState.agents.find(a => a.id === agentId) : null;
-  $("modalTitle").textContent = agent ? `Scheda di ${agent.name}` : "Assumi un nuovo agente";
-  $("fName").value = agent ? agent.name : "";
-  $("fRole").value = agent ? agent.role : "";
-  $("fDesk").value = agent ? agent.desk : "";
-  $("fAvatar").value = agent ? (agent.avatar || "") : "🪑";
-  $("fColor").value = agent && /^#[0-9a-fA-F]{6}$/.test(agent.color || "") ? agent.color : "#39d0d8";
-  $("fPersona").value = agent ? agent.persona : "";
-  $("deleteAgentBtn").style.display = agent ? "inline-block" : "none";
-  $("agentOverlay").classList.add("open");
-  $("fName").focus();
-}
-function closeAgentModal(){ $("agentOverlay").classList.remove("open"); editingAgentId = null; }
-
-$("hireBtn").addEventListener("click", () => openAgentModal(null));
-$("cancelAgentBtn").addEventListener("click", closeAgentModal);
-$("agentOverlay").addEventListener("click", (e) => { if (e.target === $("agentOverlay")) closeAgentModal(); });
-
-$("saveAgentBtn").addEventListener("click", async () => {
-  const payload = {
-    name: $("fName").value.trim(),
-    role: $("fRole").value.trim(),
-    desk: $("fDesk").value.trim(),
-    avatar: $("fAvatar").value.trim() || "🪑",
-    color: $("fColor").value,
-    persona: $("fPersona").value.trim(),
-  };
-  if (!payload.name || !payload.role || !payload.desk || !payload.persona) {
-    return toast("Nome, ruolo, postazione e istruzioni sono obbligatori.", true);
-  }
-  try {
-    const data = editingAgentId
-      ? await api(`/api/agents/${encodeURIComponent(editingAgentId)}`, { method: "PUT", body: JSON.stringify(payload) })
-      : await api("/api/agents", { method: "POST", body: JSON.stringify(payload) });
-    render(data.state);
-    closeAgentModal();
-    toast(editingAgentId ? "Scheda agente aggiornata." : `${payload.name} è stato assunto. Benvenuto in ufficio!`);
-  } catch (err) { toast(err.message, true); }
-});
-
-$("deleteAgentBtn").addEventListener("click", async () => {
-  if (!editingAgentId) return;
-  const agent = currentState.agents.find(a => a.id === editingAgentId);
-  if (!confirm(`Licenziare ${agent ? agent.name : "questo agente"}? La sua scrivania resterà libera.`)) return;
-  try {
-    const data = await api(`/api/agents/${encodeURIComponent(editingAgentId)}`, { method: "DELETE" });
-    render(data.state);
-    closeAgentModal();
-    toast("Agente licenziato.");
-  } catch (err) { toast(err.message, true); }
-});
-
-// ---------- Boot ----------
-$("loginBtn").addEventListener("click", doLogin);
-$("loginToken").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") { e.preventDefault(); doLogin(); }
-});
-$("logoutBtn").addEventListener("click", doLogout);
-
-(async function boot(){
-  try {
-    const session = await api("/api/session");
-    if (session.authenticated) {
-      await enterOffice();
-    } else {
-      showLogin();
-    }
-  } catch {
-    showLogin("Server non raggiungibile: controlla che l'ufficio sia acceso.");
-  }
-})();
+// ---------- Start ----------
+setMode("assign");
+boot();
