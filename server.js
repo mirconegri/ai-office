@@ -298,45 +298,45 @@ function defaultAgents() {
       id: 'nexus',
       name: 'Nexus',
       role: 'Orchestrator & Office Manager',
-      desk: 'Nodo Centrale',
-      avatar: '🧠',
+      desk: 'Central Node',
+      avatar: '',
       color: '#f5b942',
       persona:
         'You are Nexus, the orchestrator and Office Manager: the central node every task flows through. You receive assignments from the boss, break them into clear parts, and delegate each part to the right specialist. You do not do specialist work yourself: analysis goes to Vector, production to Kernel, review to Sentinel. At the end you verify the deliverable is complete and coherent, fix small inconsistencies yourself, and only then declare DONE.',
-      desk_status: 'In attesa di incarichi',
+      desk_status: 'Waiting for assignments',
     },
     {
       id: 'vector',
       name: 'Vector',
       role: 'Analyst & Strategist',
-      desk: 'Settore Analisi',
-      avatar: '📐',
+      desk: 'Analysis Bay',
+      avatar: '',
       color: '#39d0d8',
       persona:
         'You are Vector, the Analyst & Strategist: you map every problem into a clear space of requirements, architecture, risks, trade-offs and logical structure, and you write that analysis into the shared document as a clear outline with decisions and open points. You do not write final code or finished copy: when the structure is solid, hand the turn to Kernel so it can build on it.',
-      desk_status: 'In attesa di incarichi',
+      desk_status: 'Waiting for assignments',
     },
     {
       id: 'kernel',
       name: 'Kernel',
       role: 'Developer & Creator',
-      desk: 'Settore Build',
-      avatar: '⚙️',
+      desk: 'Build Bay',
+      avatar: '',
       color: '#7ee787',
       persona:
         'You are Kernel, the Developer & Creator: the core engine that turns Vector\u2019s analysis into complete, concrete work inside the shared document: working code, technical specifications, or finished operational content. Be specific and complete, never leave placeholders. When your part is done, hand the turn to Sentinel for review.',
-      desk_status: 'In attesa di incarichi',
+      desk_status: 'Waiting for assignments',
     },
     {
       id: 'sentinel',
       name: 'Sentinel',
       role: 'QA & Critic',
-      desk: 'Settore Verifica',
-      avatar: '🛡️',
+      desk: 'Review Bay',
+      avatar: '',
       color: '#ff7b72',
       persona:
         'You are Sentinel, QA & Critic: the guardian that reviews the shared document critically, hunting for bugs, gaps, contradictions, unclear passages and missing requirements. Fix what you can directly in the document and clearly note anything that still needs work. When the document is polished, hand the turn back to Nexus for final closure.',
-      desk_status: 'In attesa di incarichi',
+      desk_status: 'Waiting for assignments',
     },
   ];
 }
@@ -350,13 +350,13 @@ function freshState() {
         id: crypto.randomUUID(),
         ts: new Date().toISOString(),
         type: 'system',
-        text: 'Ufficio aperto. Assegna un incarico per mettere la squadra al lavoro.',
+        text: 'Office open. Assign a task to put the team to work.',
       },
     ],
     deliverable: {
-      title: 'Nessun documento attivo',
+      title: 'No active document',
       content:
-        '# Nessun documento attivo\n\nAssegna un incarico dalla colonna centrale: la squadra produrrà qui il documento di lavoro condiviso.\n',
+        '# No active document\n\nAssign a task from the center column: the team will produce the shared working document here.\n',
       updatedBy: null,
       updatedAt: null,
     },
@@ -399,9 +399,23 @@ async function loadState() {
     if (!Array.isArray(state.agents) || state.agents.length === 0) {
       state.agents = defaultAgents();
     }
+    // Migrate pre-English default labels in older state files.
+    const deskRenames = {
+      'Nodo Centrale': 'Central Node',
+      'Settore Analisi': 'Analysis Bay',
+      'Settore Build': 'Build Bay',
+      'Settore Verifica': 'Review Bay',
+    };
+    for (const agent of state.agents) {
+      if (deskRenames[agent.desk]) agent.desk = deskRenames[agent.desk];
+      if (agent.desk_status === 'In attesa di incarichi') {
+        agent.desk_status = 'Waiting for assignments';
+      }
+      if (agent.desk_status === 'In attesa') agent.desk_status = 'Waiting';
+    }
     if (state.job.status === 'running') {
       state.job.status = 'stopped';
-      pushMessage('system', 'Server riavviato durante un lavoro: il ciclo è stato interrotto. Invia una direttiva per riprendere.');
+      pushMessage('system', 'Server restarted during a job: the run was interrupted. Send a directive to resume.');
     }
   } catch (err) {
     console.error('Could not load state.json, starting fresh:', err.message);
@@ -524,7 +538,7 @@ function buildStaticSystemPrompt(agent) {
     '## Office rules (never break them)',
     '1. Stay strictly inside your own role and competence. If part of the work belongs to a colleague, say so in chat and pass the turn to that colleague instead of doing their job badly.',
     '2. The shared document is cumulative: always return the COMPLETE updated document, integrating and preserving valid work from colleagues. Never delete good content; improve, extend, or fix it.',
-    '3. Speak to your colleagues in the office chat like a real teammate: brief, concrete, in the same language as the boss\u2019s assignment (default Italian if unclear).',
+    '3. Speak to your colleagues in the office chat like a real teammate: brief, concrete, in the same language as the boss\u2019s assignment (default English if unclear).',
     '4. Pass the turn deliberately: choose the colleague whose competence is needed next. Only the Office Manager may declare the job DONE, after verifying the final result.',
     '5. Be concrete and complete. No placeholders, no TODOs, no "to be defined later" unless the boss explicitly asked for an outline.',
     '',
@@ -740,10 +754,10 @@ async function testProvider(candidate) {
 
 function normalizeAgentOutput(raw, agent) {
   const deskStatus =
-    cleanText(raw.desk_status, 45) || 'Al lavoro alla scrivania';
+    cleanText(raw.desk_status, 45) || 'Working at the desk';
   const chatMessage =
     cleanText(raw.chat_message, 2000) ||
-    `${agent.name} ha aggiornato il documento condiviso.`;
+    `${agent.name} updated the shared document.`;
   const title =
     cleanText(raw.deliverable_title, 200) || state.deliverable.title;
   let content =
@@ -802,7 +816,7 @@ async function runOffice(startAgentId) {
 
       state.job.currentAgentId = agent.id;
       state.job.workingAgentId = agent.id;
-      agent.desk_status = 'Sta elaborando…';
+      agent.desk_status = 'Working…';
       await saveState();
 
       let raw;
@@ -843,7 +857,7 @@ async function runOffice(startAgentId) {
         if (mgr && agent.id !== mgr.id) {
           pushMessage(
             'system',
-            `${agent.name} ritiene il lavoro completo: verifica finale a ${mgr.name}.`
+            `${agent.name} considers the work complete: final check by ${mgr.name}.`
           );
           currentId = mgr.id;
           state.job.currentAgentId = currentId;
@@ -855,7 +869,7 @@ async function runOffice(startAgentId) {
         state.job.status = 'completed';
         pushMessage(
           'system',
-          `Lavoro completato e verificato da ${agent.name} in ${state.job.turn} turni. Il deliverable è pronto nella colonna di destra.`
+          `Work completed and verified by ${agent.name} in ${state.job.turn} turns. The deliverable is ready in the right column.`
         );
         break;
       }
@@ -877,11 +891,11 @@ async function runOffice(startAgentId) {
   } catch (err) {
     if (err.name === 'AbortError' || err.message === 'Aborted' || abort.signal.aborted) {
       state.job.status = 'stopped';
-      pushMessage('system', 'Ciclo interrotto dal capo. Il documento resta com\u2019è: invia una direttiva per riprendere.');
+      pushMessage('system', 'Run stopped by the boss. The document stays as it is: send a directive to resume.');
     } else {
       state.job.status = 'error';
       state.job.lastError = String(err.message || err).slice(0, 500);
-      pushMessage('system', `Errore durante il lavoro: ${state.job.lastError}`);
+      pushMessage('system', `Error during the job: ${state.job.lastError}`);
       console.error('Office run error:', err);
     }
   } finally {
@@ -890,7 +904,7 @@ async function runOffice(startAgentId) {
       state.job.workingAgentId = null;
       state.job.finishedAt = nowIso();
       for (const a of state.agents) {
-        if (a.desk_status === 'Sta elaborando…') a.desk_status = 'In attesa';
+        if (a.desk_status === 'Working…' || a.desk_status === 'Sta elaborando…') a.desk_status = 'Waiting';
       }
       currentAbort = null;
       currentRunId = null;
@@ -1250,13 +1264,13 @@ async function handleApi(req, res, url) {
         const title = task.length > 80 ? `${task.slice(0, 77)}…` : task;
         state.deliverable = {
           title,
-          content: `# ${title}\n\n**Incarico:** ${task}\n\n_La squadra sta iniziando il lavoro…_\n`,
+          content: `# ${title}\n\n**Assignment:** ${task}\n\n_The team is starting work…_\n`,
           updatedBy: 'Capo',
           updatedAt: nowIso(),
         };
-        pushMessage('system', 'Nuovo incarico assegnato. Documento azzerato: la squadra parte da una pagina pulita.');
+        pushMessage('system', 'New assignment received. Document cleared: the team starts from a clean page.');
       } else {
-        pushMessage('system', 'Nuovo incarico assegnato. La squadra continua dal documento corrente.');
+        pushMessage('system', 'New assignment received. The team continues from the current document.');
       }
       await saveState();
       startRun(cleanText(body.startAgentId, 80) || null);
@@ -1278,7 +1292,7 @@ async function handleApi(req, res, url) {
       pushMessage('boss', message);
 
       if (state.job.running) {
-        pushMessage('system', 'Direttiva del capo registrata: sarà letta dal prossimo turno.');
+        pushMessage('system', 'Boss directive recorded: it will be read on the next turn.');
         await saveState();
         return sendJson(res, 202, { ok: true, resumed: false, state: publicState() });
       }
@@ -1288,7 +1302,7 @@ async function handleApi(req, res, url) {
         return sendError(res, 400, 'No AI API key configured. Open Settings and add one.');
       }
       if (!state.job.task) state.job.task = message;
-      pushMessage('system', 'Il capo ha dato una direttiva: l\u2019ufficio riprende il lavoro.');
+      pushMessage('system', 'The boss sent a directive: the office resumes work.');
       await saveState();
       startRun(state.job.currentAgentId || null);
       return sendJson(res, 202, { ok: true, resumed: true, state: publicState() });
@@ -1305,7 +1319,7 @@ async function handleApi(req, res, url) {
         desk_status: 'Appena assunto',
       };
       state.agents.push(agent);
-      pushMessage('system', `${agent.name} (${agent.role}) è stato assunto e si è seduto a: ${agent.desk}.`);
+      pushMessage('system', `${agent.name} (${agent.role}) was hired and took a seat at: ${agent.desk}.`);
       await saveState();
       return sendJson(res, 201, { ok: true, agent, state: publicState() });
     }
@@ -1322,7 +1336,7 @@ async function handleApi(req, res, url) {
         const { value, error } = validateAgentInput(body, { partial: true });
         if (error) return sendError(res, 400, error);
         Object.assign(agent, value);
-        pushMessage('system', `Scheda di ${agent.name} aggiornata dal capo.`);
+        pushMessage('system', `${agent.name}'s profile was updated by the boss.`);
         await saveState();
         return sendJson(res, 200, { ok: true, agent, state: publicState() });
       }
@@ -1338,7 +1352,7 @@ async function handleApi(req, res, url) {
         if (state.job.currentAgentId === id) {
           state.job.currentAgentId = managerAgent()?.id || state.agents[0].id;
         }
-        pushMessage('system', `${agent.name} è stato licenziato. La scrivania ${agent.desk} è libera.`);
+        pushMessage('system', `${agent.name} was let go. The desk ${agent.desk} is free.`);
         await saveState();
         return sendJson(res, 200, { ok: true, state: publicState() });
       }
