@@ -15,13 +15,19 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 // ---------------------------------------------------------------------------
-// Minimal .env loader (no dependencies). Real environment variables win.
+// Minimal .env loader (no dependencies). Real environment variables win,
+// but an empty variable counts as unset so a stray blank panel entry
+// cannot shadow a good .env value. Several locations are checked so the
+// file works wherever the hosting panel puts it, including a persistent
+// DATA_DIR that survives redeploys.
 // ---------------------------------------------------------------------------
-async function loadDotEnv() {
-  const envPath = path.join(__dirname, '.env');
+const envDiagnostics = { filesLoaded: [], keysFromFiles: [] };
+
+async function loadDotEnvFile(envPath) {
   if (!existsSync(envPath)) return;
   try {
     const text = await readFile(envPath, 'utf8');
+    const keys = [];
     for (const line of text.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith('#')) continue;
@@ -35,19 +41,48 @@ async function loadDotEnv() {
       ) {
         value = value.slice(1, -1);
       }
-      if (key && process.env[key] === undefined) process.env[key] = value;
+      if (!key) continue;
+      keys.push(key);
+      const current = process.env[key];
+      if (current === undefined || String(current).trim() === '') {
+        process.env[key] = value;
+      }
     }
+    envDiagnostics.filesLoaded.push(envPath);
+    envDiagnostics.keysFromFiles.push(...keys);
   } catch {
     // A broken .env must never prevent startup; defaults still apply.
   }
 }
+
+async function loadDotEnv() {
+  const candidates = [
+    path.join(__dirname, '.env'),
+    path.join(process.cwd(), '.env'),
+    path.resolve(__dirname, process.env.DATA_DIR || './data', '.env'),
+  ];
+  for (const candidate of [...new Set(candidates)]) {
+    await loadDotEnvFile(candidate);
+  }
+}
 await loadDotEnv();
+
+// Case-insensitive env lookup: a panel entry typed as "admin_token"
+// still counts, instead of failing silently.
+function envGet(name) {
+  if (process.env[name] !== undefined) return process.env[name];
+  const lower = name.toLowerCase();
+  for (const key of Object.keys(process.env)) {
+    if (key.toLowerCase() === lower) return process.env[key];
+  }
+  return undefined;
+}
 
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
-const HOST = process.env.HOST || '0.0.0.0';
-const PORT = Number(process.env.PORT || 3010);
+const HOST = envGet('HOST') || '0.0.0.0';
+const PORT = Number(envGet('PORT') || 3010);
 
 // Secrets pasted into hosting panels often arrive with stray whitespace
 // or surrounding quotes. Normalize them so a correct token is never
@@ -62,9 +97,9 @@ function cleanSecret(value) {
   }
   return v;
 }
-const ADMIN_TOKEN = cleanSecret(process.env.ADMIN_TOKEN);
-const DEEPSEEK_API_KEY = cleanSecret(process.env.DEEPSEEK_API_KEY);
-const DEEPSEEK_MODEL = process.env.DEEPSEEK_MODEL || 'deepseek-flash';
+const ADMIN_TOKEN = cleanSecret(envGet('ADMIN_TOKEN'));
+const DEEPSEEK_API_KEY = cleanSecret(envGet('DEEPSEEK_API_KEY'));
+const DEEPSEEK_MODEL = envGet('DEEPSEEK_MODEL') || 'deepseek-flash';
 // Official endpoint by default. DEEPSEEK_API_URL may override it for
 // local testing or an OpenAI-compatible proxy, and accepts either the
 // base URL (https://api.deepseek.com) or the full chat endpoint
@@ -74,23 +109,23 @@ function normalizeDeepSeekUrl(raw) {
   if (!url) return 'https://api.deepseek.com/chat/completions';
   return url.endsWith('/chat/completions') ? url : `${url}/chat/completions`;
 }
-const DEEPSEEK_URL = normalizeDeepSeekUrl(process.env.DEEPSEEK_API_URL);
+const DEEPSEEK_URL = normalizeDeepSeekUrl(envGet('DEEPSEEK_API_URL'));
 
 // Thinking mode is on by default at the API (effort "high"). Leave both
 // unset for the API defaults; set DEEPSEEK_THINKING=disabled for faster,
 // cheaper turns, or DEEPSEEK_REASONING_EFFORT=low|high|max to tune it.
-const DEEPSEEK_THINKING = String(process.env.DEEPSEEK_THINKING || '')
+const DEEPSEEK_THINKING = String(envGet('DEEPSEEK_THINKING') || '')
   .trim()
   .toLowerCase();
 const DEEPSEEK_REASONING_EFFORT = String(
-  process.env.DEEPSEEK_REASONING_EFFORT || ''
+  envGet('DEEPSEEK_REASONING_EFFORT') || ''
 )
   .trim()
   .toLowerCase();
-const MAX_TURNS = Math.max(1, Number(process.env.MAX_TURNS || 8) || 8);
+const MAX_TURNS = Math.max(1, Number(envGet('MAX_TURNS') || 8) || 8);
 const TURN_PAUSE_MS = 1200;
 const API_TIMEOUT_MS = 120_000;
-const DATA_DIR = path.resolve(__dirname, process.env.DATA_DIR || './data');
+const DATA_DIR = path.resolve(__dirname, envGet('DATA_DIR') || './data');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const MAX_BODY_BYTES = 1_000_000;
@@ -101,7 +136,7 @@ const MAX_DELIVERABLE_CHARS = 60_000;
 // HttpOnly cookie. The token itself never touches localStorage or the URL.
 const SESSION_COOKIE = 'ai_office_session';
 const SESSION_TTL_MS =
-  Math.max(1, Number(process.env.SESSION_TTL_HOURS || 168) || 168) * 3600_000;
+  Math.max(1, Number(envGet('SESSION_TTL_HOURS') || 168) || 168) * 3600_000;
 const LOGIN_MAX_FAILURES = 5;
 const LOGIN_WINDOW_MS = 10 * 60_000;
 const sessions = new Map(); // sha256(sessionId) -> { expiresAt, ip }
@@ -738,8 +773,8 @@ function isAuthorized(req) {
 }
 
 function cookieSecure(req) {
-  if (process.env.COOKIE_SECURE === '1') return true;
-  if (process.env.COOKIE_SECURE === '0') return false;
+  if (envGet('COOKIE_SECURE') === '1') return true;
+  if (envGet('COOKIE_SECURE') === '0') return false;
   return String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https';
 }
 
@@ -1077,6 +1112,13 @@ const server = http.createServer(async (req, res) => {
       service: 'ai-office',
       time: nowIso(),
       running: state.job.running,
+      // Presence booleans only (never values): enough to diagnose a
+      // misconfigured deployment from outside, without leaking secrets.
+      config: {
+        adminToken: Boolean(ADMIN_TOKEN),
+        deepseekKey: Boolean(DEEPSEEK_API_KEY),
+        model: DEEPSEEK_MODEL,
+      },
     });
   }
 
@@ -1090,20 +1132,45 @@ const server = http.createServer(async (req, res) => {
 
 await loadState();
 
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    console.error(
+      `ERROR: port ${PORT} is already in use — another instance is still running and answering requests (possibly with old settings). Stop the old instance, then start again.`
+    );
+  } else {
+    console.error('Server error:', err.message);
+  }
+  process.exit(1);
+});
+
 server.listen(PORT, HOST, () => {
   console.log(`ai-office listening on http://${HOST}:${PORT}`);
   console.log(`Data directory: ${DATA_DIR}`);
   console.log(`DeepSeek model: ${DEEPSEEK_MODEL} | endpoint: ${DEEPSEEK_URL}`);
-  // Lengths only, never values: they let the boss verify in the hosting
-  // logs that the env vars actually arrived, without leaking secrets.
-  if (ADMIN_TOKEN) {
-    console.log(`ADMIN_TOKEN configured (${ADMIN_TOKEN.length} chars).`);
-  } else {
-    console.warn('WARNING: ADMIN_TOKEN is not set — login will return 503. Set it and restart the deployment.');
+
+  // Env diagnostics (names and lengths only, never values): they let the
+  // boss verify in the hosting logs that the variables actually reached
+  // this process, and spot typos in variable names.
+  const relevant = Object.keys(process.env).filter((k) =>
+    /ADMIN|TOKEN|DEEPSEEK|PORT|HOST|DATA_DIR|SESSION|COOKIE|MAX_TURNS/i.test(k)
+  );
+  console.log(
+    `Env check: ADMIN_TOKEN=${ADMIN_TOKEN ? `present (${ADMIN_TOKEN.length} chars)` : 'MISSING'} | DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY ? `present (${DEEPSEEK_API_KEY.length} chars)` : 'MISSING'}`
+  );
+  console.log(
+    `Env names seen by this process: ${relevant.length ? relevant.sort().join(', ') : '(none relevant)'}`
+  );
+  console.log(
+    envDiagnostics.filesLoaded.length
+      ? `.env files loaded: ${envDiagnostics.filesLoaded.join(', ')} (keys: ${[...new Set(envDiagnostics.keysFromFiles)].join(', ') || 'none'})`
+      : '.env files loaded: none (configuration comes from panel env vars only)'
+  );
+  if (!ADMIN_TOKEN) {
+    console.warn(
+      'WARNING: ADMIN_TOKEN did not reach this process — login will return 503. Check the variable name is exactly ADMIN_TOKEN on THIS deployment, then restart it. Fallback: put a .env file next to server.js (or in DATA_DIR) containing ADMIN_TOKEN=...'
+    );
   }
-  if (DEEPSEEK_API_KEY) {
-    console.log(`DEEPSEEK_API_KEY configured (${DEEPSEEK_API_KEY.length} chars).`);
-  } else {
+  if (!DEEPSEEK_API_KEY) {
     console.warn('WARNING: DEEPSEEK_API_KEY is not set — agents cannot work yet.');
   }
 });
