@@ -48,8 +48,22 @@ await loadDotEnv();
 // ---------------------------------------------------------------------------
 const HOST = process.env.HOST || '0.0.0.0';
 const PORT = Number(process.env.PORT || 3010);
-const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
-const DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY || '';
+
+// Secrets pasted into hosting panels often arrive with stray whitespace
+// or surrounding quotes. Normalize them so a correct token is never
+// rejected over a copy-paste artifact.
+function cleanSecret(value) {
+  let v = String(value || '').trim();
+  if (
+    (v.startsWith('"') && v.endsWith('"')) ||
+    (v.startsWith("'") && v.endsWith("'"))
+  ) {
+    v = v.slice(1, -1).trim();
+  }
+  return v;
+}
+const ADMIN_TOKEN = cleanSecret(process.env.ADMIN_TOKEN);
+const DEEPSEEK_API_KEY = cleanSecret(process.env.DEEPSEEK_API_KEY);
 const DEEPSEEK_MODEL = process.env.DEEPSEEK_MODEL || 'deepseek-flash';
 // Official endpoint by default. DEEPSEEK_API_URL may override it for
 // local testing or an OpenAI-compatible proxy, and accepts either the
@@ -862,11 +876,12 @@ async function handleApi(req, res, url) {
     const ip = clientIp(req);
     const blockedMs = loginBlockedForMs(ip);
     if (blockedMs > 0) {
+      const retryAfterSeconds = Math.ceil(blockedMs / 1000);
       return sendJson(
         res,
         429,
-        { error: 'Too many failed attempts. Try again later.' },
-        { 'Retry-After': String(Math.ceil(blockedMs / 1000)) }
+        { error: 'Too many failed attempts. Try again later.', retryAfterSeconds },
+        { 'Retry-After': String(retryAfterSeconds) }
       );
     }
     let body;
@@ -1078,8 +1093,19 @@ await loadState();
 server.listen(PORT, HOST, () => {
   console.log(`ai-office listening on http://${HOST}:${PORT}`);
   console.log(`Data directory: ${DATA_DIR}`);
-  if (!ADMIN_TOKEN) console.warn('WARNING: ADMIN_TOKEN is not set — /api/* will return 503.');
-  if (!DEEPSEEK_API_KEY) console.warn('WARNING: DEEPSEEK_API_KEY is not set — agents cannot work yet.');
+  console.log(`DeepSeek model: ${DEEPSEEK_MODEL} | endpoint: ${DEEPSEEK_URL}`);
+  // Lengths only, never values: they let the boss verify in the hosting
+  // logs that the env vars actually arrived, without leaking secrets.
+  if (ADMIN_TOKEN) {
+    console.log(`ADMIN_TOKEN configured (${ADMIN_TOKEN.length} chars).`);
+  } else {
+    console.warn('WARNING: ADMIN_TOKEN is not set — login will return 503. Set it and restart the deployment.');
+  }
+  if (DEEPSEEK_API_KEY) {
+    console.log(`DEEPSEEK_API_KEY configured (${DEEPSEEK_API_KEY.length} chars).`);
+  } else {
+    console.warn('WARNING: DEEPSEEK_API_KEY is not set — agents cannot work yet.');
+  }
 });
 
 function shutdown(signal) {

@@ -17,7 +17,12 @@ async function api(path, options = {}){
   if (res.status === 401 && path !== "/api/login") {
     showLogin("Sessione scaduta: accedi di nuovo.");
   }
-  if (!res.ok) throw new Error(data.error || ("Errore HTTP " + res.status));
+  if (!res.ok) {
+    const err = new Error(data.error || ("Errore HTTP " + res.status));
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
   return data;
 }
 
@@ -52,8 +57,19 @@ async function doLogin(){
     await enterOffice();
     toast("Benvenuto in ufficio, capo.");
   } catch (err) {
-    $("loginError").textContent =
-      err.message === "Invalid token" ? "Token non valido. Riprova." : err.message;
+    if (err.status === 503) {
+      $("loginError").textContent =
+        "Il server non ha ADMIN_TOKEN configurato: impostalo su Homedroid e riavvia il deployment.";
+    } else if (err.status === 429) {
+      const mins = Math.max(1, Math.ceil((err.data?.retryAfterSeconds || 600) / 60));
+      $("loginError").textContent =
+        `Troppi tentativi sbagliati: riprova tra ${mins} min, oppure riavvia il deployment per azzerare il blocco.`;
+    } else if (err.status === 401) {
+      $("loginError").textContent =
+        "Token non valido: controlla che sia identico a quello su Homedroid (niente virgolette) e di aver riavviato il deployment dopo averlo impostato.";
+    } else {
+      $("loginError").textContent = err.message;
+    }
     const card = $("loginCard");
     card.classList.remove("shake");
     void card.offsetWidth;
