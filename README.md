@@ -29,7 +29,7 @@ designed for an Android ARM64 device running [Homedroid](https://homedroid.app)
                         │  │  plan    │ │  feed    │ │             │  │
                         │  └────┬─────┘ └────┬─────┘ └──────┬──────┘  │
                         └───────┼────────────┼──────────────┼─────────┘
-                                │  polling every 2s (x-admin-token)
+                                │  polling every 2s (session cookie)
                                 ▼            ▼              ▼
                         ┌─────────────────────────────────────────────┐
                         │          ai-office server (Node.js)         │
@@ -42,8 +42,8 @@ designed for an Android ARM64 device running [Homedroid](https://homedroid.app)
                         │  │ state.json │              │ JSON mode    │
                         │  │ (DATA_DIR) │              ▼              │
                         │  └────────────┘   ┌──────────────────────┐  │
-                        └───────────────────│ DeepSeek API         │──┘
-                                            │ deepseek-flash       │
+                        └───────────────────│ AI provider API      │──┘
+                                            │ DeepSeek/OpenRouter  │
                                             └──────────────────────┘
 ```
 
@@ -72,7 +72,7 @@ lights up in the floor plan in real time.
 - **Context-cache friendly prompts.** The static part of the system prompt
   (office rules, agent identity, roster, output schema) comes first; the
   dynamic part (current task, document, recent chat) is appended last, so
-  DeepSeek's context caching can reuse the prefix across turns.
+  provider context caching can reuse the prefix across turns.
 - **Anti-loop guardrails.** `MAX_TURNS` caps consecutive turns per run, a
   1.2s pause separates turns, an `AbortController` powers the instant Stop
   button, and malformed JSON triggers one corrective retry before failing
@@ -85,13 +85,13 @@ lights up in the floor plan in real time.
 
 | Agent | Role | Desk | Job |
 |-------|------|------|-----|
-| 🧠 Nexus | Orchestrator & Office Manager | Nodo Centrale | Receives assignments, delegates, verifies, closes |
-| 📐 Vector | Analyst & Strategist | Settore Analisi | Requirements, architecture, risks, structure |
-| ⚙️ Kernel | Developer & Creator | Settore Build | Code, specs, finished operational content |
-| 🛡️ Sentinel | QA & Critic | Settore Verifica | Bug hunting, gaps, inconsistencies, polish |
+| Nexus | Orchestrator & Office Manager | Central Node | Receives assignments, delegates, verifies, closes |
+| Vector | Analyst & Strategist | Analysis Bay | Requirements, architecture, risks, structure |
+| Kernel | Developer & Creator | Build Bay | Code, specs, finished operational content |
+| Sentinel | QA & Critic | Review Bay | Bug hunting, gaps, inconsistencies, polish |
 
-Click any desk in the UI to edit name, role, desk, avatar, color, or
-instructions — or fire the agent. **+ Assumi Agente** hires a new one with
+Click any desk in the UI to edit name, role, desk, color, or
+instructions — or let the agent go. **Hire agent** adds a new one with
 its own desk and persona.
 
 ## Quick start (local)
@@ -99,7 +99,7 @@ its own desk and persona.
 ```bash
 git clone <this-repo> ai-office
 cd ai-office
-cp .env.example .env        # fill in DEEPSEEK_API_KEY and ADMIN_TOKEN
+cp .env.example .env        # fill in ADMIN_TOKEN (the AI key can also be added later in Settings)
 node server.js
 ```
 
@@ -116,27 +116,56 @@ openssl rand -hex 32
 
 ## Configuration
 
-All configuration is via environment variables (a `.env` file next to
-`server.js` is loaded automatically; real environment variables win).
+Two layers, in order of precedence:
+
+1. **In-app Settings** (top-right of the UI): provider, model, API key,
+   thinking mode, reasoning effort, temperature, max turns and turn
+   pause. Saved to `DATA_DIR/settings.json` (mode `0600`) and applied
+   immediately, no restart needed. The API key is stored server-side and
+   never sent back to the browser (only a masked hint is shown).
+2. **Environment variables**: the boot defaults used until Settings
+   override them. A `.env` file next to `server.js` (or in the working
+   directory, or in `DATA_DIR`) is loaded automatically; real environment
+   variables win over `.env` values.
+
+### Providers
+
+Any OpenAI-compatible chat API can power the office:
+
+| Provider | Base URL | Default model |
+|----------|----------|---------------|
+| DeepSeek | `https://api.deepseek.com` | `deepseek-flash` |
+| OpenRouter | `https://openrouter.ai/api/v1` | `deepseek/deepseek-v4.1-flash` |
+| Custom | *(your endpoint)* | *(your model id)* |
+
+The Settings menu includes a **Test connection** button that checks the
+provider's `/models` endpoint and verifies the chosen model id. Endpoints
+that reject `response_format: json_object` are retried once without it;
+the JSON contract is still enforced by parsing.
+
+### Environment variables
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PORT` | `3010` | HTTP port |
 | `HOST` | `0.0.0.0` | Bind address |
-| `DEEPSEEK_API_KEY` | — | DeepSeek API key (required for agents to work) |
-| `DEEPSEEK_MODEL` | `deepseek-flash` | Model id sent to the API (see note below) |
-| `DEEPSEEK_API_URL` | `https://api.deepseek.com/chat/completions` | Optional override; accepts the base URL or the full endpoint |
-| `DEEPSEEK_THINKING` | *(API default: enabled)* | `disabled` for faster/cheaper turns |
-| `DEEPSEEK_REASONING_EFFORT` | *(API default: high)* | `low`, `high`, or `max` |
+| `AI_PROVIDER` | `deepseek` | `deepseek`, `openrouter`, or `custom` |
+| `AI_API_KEY` | — | API key for the chosen provider (falls back to `DEEPSEEK_API_KEY` / `OPENROUTER_API_KEY`) |
+| `AI_MODEL` | provider default | Model id sent to the API (falls back to `DEEPSEEK_MODEL`) |
+| `AI_BASE_URL` | provider default | Endpoint root; `/chat/completions` is appended (falls back to `DEEPSEEK_API_URL`) |
+| `AI_THINKING` | *(API default: enabled)* | `disabled` for faster/cheaper turns |
+| `AI_REASONING_EFFORT` | *(API default: high)* | `low`, `high`, or `max` |
+| `AI_TEMPERATURE` | `0.6` | Sampling temperature, 0–2 |
 | `ADMIN_TOKEN` | — | Login token; also accepted as `x-admin-token` header (required) |
 | `SESSION_TTL_HOURS` | `168` | Browser session lifetime in hours (7 days) |
 | `COOKIE_SECURE` | auto | `1` forces the `Secure` cookie flag, `0` disables it; auto-detects HTTPS via `x-forwarded-proto` |
 | `MAX_TURNS` | `8` | Max consecutive agent turns per run |
-| `DATA_DIR` | `./data` | Directory holding `state.json` |
+| `TURN_PAUSE_MS` | `1200` | Pause between turns, in milliseconds |
+| `DATA_DIR` | `./data` | Directory holding `state.json` and `settings.json` |
 
-Without `ADMIN_TOKEN` the API fails closed (`503`); without
-`DEEPSEEK_API_KEY` the UI loads and explains what is missing, but agents
-cannot start working.
+The legacy `DEEPSEEK_*` variables keep working as fallbacks. Without
+`ADMIN_TOKEN` the API fails closed (`503`); without an AI API key the UI
+loads and points at Settings, but agents cannot start working.
 
 > **Which model id?** `deepseek-flash` *is* DeepSeek V4.1 Flash. Per the
 > official [Models & Pricing](https://api-docs.deepseek.com/quick_start/pricing)
@@ -161,6 +190,9 @@ the `x-admin-token` header. Query-string tokens are deliberately rejected
 | `POST` | `/api/login` | Log in `{ token }` → sets the session cookie (rate-limited) |
 | `POST` | `/api/logout` | End the session and clear the cookie |
 | `GET` | `/api/state` | Full office state: agents, chat, deliverable, job, config |
+| `GET` | `/api/settings` | Current settings (API key masked, never returned raw) |
+| `PUT` | `/api/settings` | Save provider/model/key/generation/office settings |
+| `POST` | `/api/settings/test` | Test a provider configuration against its `/models` endpoint |
 | `POST` | `/api/jobs` | Assign a task `{ task, resetDocument?, startAgentId? }` → `202` |
 | `POST` | `/api/jobs/stop` | Stop the running cycle immediately |
 | `POST` | `/api/jobs/nudge` | Boss directive `{ message }`: read next turn, or resumes work if idle |
@@ -180,8 +212,8 @@ curl -X POST http://localhost:3010/api/jobs \
 
 ### Agent output contract
 
-Each DeepSeek call uses `response_format: { "type": "json_object" }` and
-must return:
+Each AI call uses `response_format: { "type": "json_object" }` (with a
+one-time fallback for endpoints that reject it) and must return:
 
 ```json
 {
@@ -232,7 +264,7 @@ with the office reachable at `https://agents.mirconegri.com`.
 | Tunnel error on every hostname | The `cloudflared` connector (or the phone) is offline |
 | `502` on `office.` only | Tunnel is up but the deployment is stopped, or the origin IP/port is stale |
 | `/health` answers on LAN but not via tunnel | Origin points at the wrong address — use the phone's current LAN IP |
-| UI loads, agents never start | `DEEPSEEK_API_KEY` missing or invalid — check the banner and server log |
+| UI loads, agents never start | No AI API key configured — open Settings, add the key, and use Test connection |
 | Login keeps failing with `429` | Rate limit: 5 wrong attempts block the IP for 10 minutes — wait, then retry |
 | Login works locally but not via tunnel | Cookie `Secure` flag mismatch: set `COOKIE_SECURE=1` behind HTTPS, or check `x-forwarded-proto` |
 
