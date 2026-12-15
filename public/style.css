@@ -26,6 +26,11 @@
 
 * { box-sizing: border-box; }
 
+/* The hidden attribute must always win over component display rules
+   (.app, .modal-overlay, .btn all set display). Without this, hidden
+   screens and modals stay visible and block the UI. */
+[hidden] { display: none !important; }
+
 html, body { height: 100%; }
 
 body {
@@ -109,7 +114,15 @@ input[type="number"], select, textarea {
 textarea { resize: vertical; line-height: 1.55; }
 input:focus, select:focus, textarea:focus { border-color: var(--accent); outline: none; }
 input::placeholder, textarea::placeholder { color: var(--text-3); }
-select { appearance: none; }
+select {
+  appearance: none;
+  padding-right: 36px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23a7abb3' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+  background-size: 16px;
+  cursor: pointer;
+}
 
 input[type="color"] {
   width: 100%;
