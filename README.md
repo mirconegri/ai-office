@@ -223,6 +223,7 @@ the JSON contract is still enforced by parsing.
 | `TIKTOK_CLIENT_KEY` | _(empty)_ | TikTok developer app client key |
 | `TIKTOK_CLIENT_SECRET` | _(empty)_ | TikTok developer app client secret |
 | `TIKTOK_REDIRECT_URI` | _(empty)_ | OAuth redirect URI registered in the TikTok app |
+| `AI_TIMEOUT_MS` | `240000` | Per-call AI timeout; transient timeouts/5xx retry twice with backoff |
 | `DATA_DIR` | `./data` | Directory holding `state.json` and `settings.json` |
 
 The legacy `DEEPSEEK_*` variables keep working as fallbacks. Without

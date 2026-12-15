@@ -343,7 +343,9 @@ function publicSettings() {
   };
 }
 
-const API_TIMEOUT_MS = 120_000;
+// Thinking models with large tool contexts can legitimately take minutes;
+// keep the ceiling generous and retry transient timeouts (see orchestrator).
+const API_TIMEOUT_MS = Math.max(10_000, Number(envGet('AI_TIMEOUT_MS')) || 240_000);
 
 // ---------------------------------------------------------------------------
 // Agent tools
@@ -1516,19 +1518,37 @@ async function runOffice(startAgentId) {
       await saveState();
 
       async function callWithRetry(toolContext = '') {
-        try {
-          return await callAI(agent, abort.signal, '', toolContext);
-        } catch (err) {
-          if (err.message === 'MALFORMED_JSON') {
-            return callAI(
-              agent,
-              abort.signal,
-              '\n\nIMPORTANT: your previous reply was not valid JSON. Reply again with ONLY the valid JSON object described above, no extra text.',
-              toolContext
+        // Transient failures (API timeout, network reset, 5xx) get up to
+        // two retries with backoff: a single slow DeepSeek response must
+        // not kill an otherwise healthy job.
+        const MAX_ATTEMPTS = 3;
+        for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+          try {
+            return await callAI(agent, abort.signal, '', toolContext);
+          } catch (err) {
+            if (err.message === 'MALFORMED_JSON' && attempt === 1) {
+              return callAI(
+                agent,
+                abort.signal,
+                '\n\nIMPORTANT: your previous reply was not valid JSON. Reply again with ONLY the valid JSON object described above, no extra text.',
+                toolContext
+              );
+            }
+            const transient =
+              err.message === 'AI API timeout' ||
+              err.status === 429 ||
+              (Number(err.status) >= 500 && Number(err.status) < 600) ||
+              /fetch failed|ECONNRESET|ETIMEDOUT|socket|network/i.test(String(err.message || ''));
+            if (!transient || attempt === MAX_ATTEMPTS || abort.signal.aborted) throw err;
+            pushMessage(
+              'system',
+              `${agent.name}: AI call hit a transient failure (${String(err.message).slice(0, 80)}). Retrying (${attempt}/${MAX_ATTEMPTS - 1})…`
             );
+            await saveState();
+            await sleep(attempt * 4000, abort.signal);
           }
-          throw err;
         }
+        throw new Error('AI API timeout');
       }
 
       let raw = await callWithRetry();
