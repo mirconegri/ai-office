@@ -111,6 +111,32 @@ filter graph to the workspace, encode with
 `ffmpeg -filter_complex_script filter.txt`, and verify the result with
 `ffprobe`. The rendered file appears in the workspace list for download.
 
+## TikTok publishing (official API)
+
+Agents can publish workspace videos to TikTok through the official
+Content Posting API — never with account passwords. The flow is:
+
+1. Create a TikTok developer app at
+   [developers.tiktok.com](https://developers.tiktok.com), add the
+   **Login Kit** and **Content Posting API** products, and request the
+   scopes `user.info.basic`, `video.publish`, `video.upload`.
+2. Register the redirect URI `https://<your-office-host>/oauth/tiktok/callback`
+   (for the reference deployment:
+   `https://agents.mirconegri.com/oauth/tiktok/callback`).
+3. In the office **Settings → TikTok publishing**, enter the client key,
+   client secret and redirect URI, save, then **Connect TikTok account**
+   and approve the OAuth consent in the TikTok tab.
+4. Agents now get a `publish_tiktok` tool. It only *requests* a
+   publication: the request appears in the office UI, and the server
+   uploads the file (chunked FILE_UPLOAD) only after you click
+   **Approve & publish**. OAuth tokens live in `settings.json` (mode
+   0600) and are never exposed to agents or the browser.
+
+TikTok policy note: apps that have not passed TikTok's audit can only
+post privately (`SELF_ONLY`); public posting unlocks after the audit.
+Submit the audit from the developer portal once the integration works
+end to end in private mode.
+
 ## The default team
 
 | Agent | Role | Desk | Job |
@@ -194,6 +220,9 @@ the JSON contract is still enforced by parsing.
 | `TOOLS_WEB` | `1` | Enable `web_search` / `web_fetch` |
 | `TOOLS_FILES` | `1` | Enable workspace file tools |
 | `TOOLS_TERMINAL` | `0` | Enable the sandboxed `run_command` terminal tool |
+| `TIKTOK_CLIENT_KEY` | _(empty)_ | TikTok developer app client key |
+| `TIKTOK_CLIENT_SECRET` | _(empty)_ | TikTok developer app client secret |
+| `TIKTOK_REDIRECT_URI` | _(empty)_ | OAuth redirect URI registered in the TikTok app |
 | `DATA_DIR` | `./data` | Directory holding `state.json` and `settings.json` |
 
 The legacy `DEEPSEEK_*` variables keep working as fallbacks. Without
@@ -228,6 +257,12 @@ the `x-admin-token` header. Query-string tokens are deliberately rejected
 | `POST` | `/api/settings/test` | Test a provider configuration against its `/models` endpoint |
 | `GET` | `/api/files` | List workspace files produced by agents |
 | `GET` | `/api/files/:name` | Download a workspace file |
+| `GET` | `/api/tiktok/connect` | Start the TikTok OAuth flow (returns the authorize URL) |
+| `POST` | `/api/tiktok/disconnect` | Remove TikTok tokens from the server |
+| `GET` | `/oauth/tiktok/callback` | TikTok OAuth redirect target (state-validated) |
+| `GET` | `/api/publish` | List TikTok publish requests |
+| `POST` | `/api/publish/:id/approve` | Approve a request: server uploads via the official API |
+| `POST` | `/api/publish/:id/reject` | Reject a publish request |
 | `POST` | `/api/jobs` | Assign a task `{ task, resetDocument?, startAgentId? }` → `202` |
 | `POST` | `/api/jobs/stop` | Stop the running cycle immediately |
 | `POST` | `/api/jobs/nudge` | Boss directive `{ message }`: read next turn, or resumes work if idle |
