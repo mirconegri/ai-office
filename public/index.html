@@ -126,6 +126,13 @@
         </div>
         <article id="docPreview" class="doc-body"></article>
         <pre id="docSource" class="doc-source" hidden></pre>
+        <div id="filesBlock" class="files-block" hidden>
+          <div class="files-head">
+            <span>Workspace files</span>
+            <span id="filesMeta" class="meta-mono"></span>
+          </div>
+          <ul id="filesList" class="files-list"></ul>
+        </div>
       </section>
     </main>
   </div>
@@ -232,6 +239,21 @@
         <label class="field-label" for="setTemperature">Temperature <span id="tempValue" class="mono"></span></label>
         <input id="setTemperature" type="range" min="0" max="2" step="0.1">
         <p class="field-hint">Lower is more focused and repeatable, higher is more varied. 0.6 is a good default for office work.</p>
+
+        <h4 class="settings-section">Agent tools</h4>
+        <label class="check-label tool-toggle">
+          <input id="setToolWeb" type="checkbox">
+          Web access (search and fetch public pages)
+        </label>
+        <label class="check-label tool-toggle">
+          <input id="setToolFiles" type="checkbox">
+          Workspace files (agents create real files on disk)
+        </label>
+        <label class="check-label tool-toggle">
+          <input id="setToolTerminal" type="checkbox">
+          Terminal (allowlisted commands inside the workspace)
+        </label>
+        <p class="field-hint">Web fetching blocks private addresses, files stay inside the workspace folder, and terminal commands run without a shell, without your tokens in the environment, and only from an allowlist (ls, cat, grep, node, python3, …). Every tool call is posted in the office chat. Terminal access runs real commands on this device: enable it only if you trust the models you use.</p>
 
         <h4 class="settings-section">Office behavior</h4>
         <div class="form-grid">

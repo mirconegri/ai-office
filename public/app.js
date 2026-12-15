@@ -187,6 +187,58 @@ function render() {
   renderChat();
   renderDoc();
   updateComposer();
+  refreshFiles();
+}
+
+let filesSignature = "";
+async function refreshFiles() {
+  try {
+    const { files } = await api("/api/files");
+    const signature = files.map((f) => `${f.name}:${f.size}:${f.updatedAt}`).join("|");
+    if (signature === filesSignature) return;
+    filesSignature = signature;
+    const block = $("filesBlock");
+    block.hidden = files.length === 0;
+    $("filesMeta").textContent = files.length ? `${files.length} files` : "";
+    const list = $("filesList");
+    list.replaceChildren();
+    for (const file of files) {
+      const li = document.createElement("li");
+      const name = document.createElement("span");
+      name.className = "file-name";
+      name.textContent = file.name;
+      const size = document.createElement("span");
+      size.className = "meta-mono";
+      size.textContent = file.size >= 1024 ? `${(file.size / 1024).toFixed(1)} KB` : `${file.size} B`;
+      const dl = document.createElement("button");
+      dl.type = "button";
+      dl.className = "file-dl";
+      dl.textContent = "Download";
+      dl.addEventListener("click", () => downloadFile(file.name));
+      li.append(name, size, dl);
+      list.append(li);
+    }
+  } catch {
+    // Files are best-effort UI; state polling already covers auth.
+  }
+}
+
+async function downloadFile(name) {
+  try {
+    const res = await fetch(`/api/files/${encodeURIComponent(name)}`, {
+      credentials: "same-origin",
+    });
+    if (!res.ok) throw new Error("Download failed");
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    a.click();
+    URL.revokeObjectURL(url);
+  } catch (err) {
+    toast(err.message);
+  }
 }
 
 function renderTeam() {
@@ -255,6 +307,16 @@ function renderChat() {
     if (msg.type === "system") {
       const el = document.createElement("div");
       el.className = "msg msg-system";
+      const text = document.createElement("div");
+      text.className = "msg-text";
+      text.textContent = msg.text;
+      el.append(text);
+      log.append(el);
+      continue;
+    }
+    if (msg.type === "tool") {
+      const el = document.createElement("div");
+      el.className = "msg msg-tool";
       const text = document.createElement("div");
       text.className = "msg-text";
       text.textContent = msg.text;
@@ -538,6 +600,9 @@ function fillSettings(s) {
   $("tempValue").textContent = Number(s.temperature).toFixed(1);
   $("setMaxTurns").value = s.maxTurns;
   $("setPause").value = s.turnPauseMs;
+  $("setToolWeb").checked = Boolean(s.tools?.web);
+  $("setToolFiles").checked = Boolean(s.tools?.files);
+  $("setToolTerminal").checked = Boolean(s.tools?.terminal);
   updateProviderHint();
 }
 
@@ -571,6 +636,11 @@ function collectSettings() {
     temperature: Number($("setTemperature").value),
     maxTurns: Number($("setMaxTurns").value),
     turnPauseMs: Number($("setPause").value),
+    tools: {
+      web: $("setToolWeb").checked,
+      files: $("setToolFiles").checked,
+      terminal: $("setToolTerminal").checked,
+    },
   };
 }
 
