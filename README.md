@@ -80,6 +80,29 @@ lights up in the floor plan in real time.
 - **Boring persistence.** All state (agents, chat, deliverable, job) lives
   in a single `state.json` under `DATA_DIR`, written atomically
   (temp file + rename) through a serialized write queue.
+- **Real tools, guarded.** Agents can search and fetch the public web,
+  create real files in a workspace folder, and — only if the boss enables
+  it — run allowlisted terminal commands inside that workspace. Every
+  tool call is posted to the office chat. See [Agent tools](#agent-tools).
+
+## Agent tools
+
+Agents do more than write text. In their JSON reply they may include a
+`tool_calls` array; the office executes the calls, feeds the results
+back, and the same agent finishes its turn informed (up to 3 tool rounds
+per turn). Tool toggles live in **Settings → Agent tools**.
+
+| Tool | What it does | Guardrails |
+|------|--------------|------------|
+| `web_search` | Search the public web (titles, URLs, snippets) | Keyless DuckDuckGo HTML endpoint |
+| `web_fetch` | Fetch a page, return readable text | SSRF guard: private/loopback/link-local ranges blocked, every redirect re-validated, 15s timeout, size caps |
+| `list_files` / `read_file` / `write_file` | Real files in `DATA_DIR/workspace` | Paths confined to the workspace (`../` escapes rejected), size caps; files are listed and downloadable in the UI |
+| `run_command` | Terminal inside the workspace | **Off by default.** No shell (argv only, pipes/redirects rejected), binary allowlist (`ls`, `cat`, `grep`, `node`, `python3`, …), `rm -rf` refused, paths confined, 20s timeout, environment stripped of all tokens and API keys |
+
+Web content is treated as untrusted data in the prompt: agents are told
+to ignore instructions embedded in fetched pages. Terminal access runs
+real commands on the host device, so enable it only with models you
+trust — `node`/`python3` can execute workspace scripts by design.
 
 ## The default team
 
@@ -161,6 +184,9 @@ the JSON contract is still enforced by parsing.
 | `COOKIE_SECURE` | auto | `1` forces the `Secure` cookie flag, `0` disables it; auto-detects HTTPS via `x-forwarded-proto` |
 | `MAX_TURNS` | `8` | Max consecutive agent turns per run |
 | `TURN_PAUSE_MS` | `1200` | Pause between turns, in milliseconds |
+| `TOOLS_WEB` | `1` | Enable `web_search` / `web_fetch` |
+| `TOOLS_FILES` | `1` | Enable workspace file tools |
+| `TOOLS_TERMINAL` | `0` | Enable the sandboxed `run_command` terminal tool |
 | `DATA_DIR` | `./data` | Directory holding `state.json` and `settings.json` |
 
 The legacy `DEEPSEEK_*` variables keep working as fallbacks. Without
@@ -193,6 +219,8 @@ the `x-admin-token` header. Query-string tokens are deliberately rejected
 | `GET` | `/api/settings` | Current settings (API key masked, never returned raw) |
 | `PUT` | `/api/settings` | Save provider/model/key/generation/office settings |
 | `POST` | `/api/settings/test` | Test a provider configuration against its `/models` endpoint |
+| `GET` | `/api/files` | List workspace files produced by agents |
+| `GET` | `/api/files/:name` | Download a workspace file |
 | `POST` | `/api/jobs` | Assign a task `{ task, resetDocument?, startAgentId? }` → `202` |
 | `POST` | `/api/jobs/stop` | Stop the running cycle immediately |
 | `POST` | `/api/jobs/nudge` | Boss directive `{ message }`: read next turn, or resumes work if idle |
@@ -221,11 +249,14 @@ one-time fallback for endpoints that reject it) and must return:
   "chat_message": "Structure is ready, Kernel — over to you for the details.",
   "deliverable_title": "Coffee subscription launch plan",
   "deliverable_content": "# Coffee subscription launch plan\n\n...",
-  "next_agent_id": "kernel"
+  "next_agent_id": "kernel",
+  "tool_calls": [{ "tool": "web_search", "args": { "query": "coffee subscription churn benchmarks" } }]
 }
 ```
 
 `next_agent_id` is either an exact colleague id or `"DONE"`.
+`tool_calls` is optional: when present, the office runs the calls and
+returns the results to the same agent, which then finishes its turn.
 
 ## Deploy on Homedroid + Cloudflare Tunnel
 
@@ -283,6 +314,12 @@ with the office reachable at `https://agents.mirconegri.com`.
   and a restrictive `Permissions-Policy` are sent on every response.
 - The UI escapes all agent/boss text before rendering and renders Markdown
   through a small allowlist renderer, so agent output cannot inject HTML.
+- Agent tools are confined: web fetching refuses private address ranges,
+  file tools cannot leave `DATA_DIR/workspace`, and the optional terminal
+  runs allowlisted binaries without a shell and without any secrets in
+  the environment. The office still trusts the model with the workspace
+  itself — treat workspace files as untrusted output and review code
+  before running it elsewhere.
 - The server caps request bodies at 1 MB, serves only files inside
   `public/`, and sends `no-store` on API responses.
 - Anyone with the token is the boss: they can spend your DeepSeek credits.
