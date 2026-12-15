@@ -97,12 +97,19 @@ per turn). Tool toggles live in **Settings → Agent tools**.
 | `web_search` | Search the public web (titles, URLs, snippets) | Keyless DuckDuckGo HTML endpoint |
 | `web_fetch` | Fetch a page, return readable text | SSRF guard: private/loopback/link-local ranges blocked, every redirect re-validated, 15s timeout, size caps |
 | `list_files` / `read_file` / `write_file` | Real files in `DATA_DIR/workspace` | Paths confined to the workspace (`../` escapes rejected), size caps; files are listed and downloadable in the UI |
-| `run_command` | Terminal inside the workspace | **Off by default.** No shell (argv only, pipes/redirects rejected), binary allowlist (`ls`, `cat`, `grep`, `node`, `python3`, …), `rm -rf` refused, paths confined, 20s timeout, environment stripped of all tokens and API keys |
+| `run_command` | Terminal inside the workspace | **Off by default.** No shell (argv only, pipes/redirects rejected), binary allowlist (`ls`, `cat`, `grep`, `node`, `python3`, `ffmpeg`, `ffprobe`, …), `rm -rf` refused, paths confined, 20s timeout (10 minutes for `ffmpeg` renders), environment stripped of all tokens and API keys. Non-zero exits are reported as failures with their output, so agents can fix their commands |
 
 Web content is treated as untrusted data in the prompt: agents are told
 to ignore instructions embedded in fetched pages. Terminal access runs
 real commands on the host device, so enable it only with models you
 trust — `node`/`python3` can execute workspace scripts by design.
+
+With `ffmpeg` installed on the host (on Homedroid/Alpine:
+`apk add ffmpeg font-dejavu fontconfig`), agents can also render real
+media — for example a vertical text video: write scene text files and a
+filter graph to the workspace, encode with
+`ffmpeg -filter_complex_script filter.txt`, and verify the result with
+`ffprobe`. The rendered file appears in the workspace list for download.
 
 ## The default team
 

@@ -352,7 +352,7 @@ function toolDefinitions() {
     tools.push({
       name: 'run_command',
       usage:
-        'run_command { "command": "ls -la" } — run an allowlisted command inside the workspace (ls, cat, grep, node <script>, python3 <script>, ...). No shell, no pipes, paths confined to the workspace',
+        'run_command { "command": "ls -la" } — run an allowlisted command inside the workspace (ls, cat, grep, node <script>, python3 <script>, ffmpeg, ffprobe, ...). No shell, no pipes, paths confined to the workspace. ffmpeg renders get a longer timeout',
     });
   }
   return tools;
@@ -547,6 +547,8 @@ const TERMINAL_ALLOWLIST = new Set([
   'ls', 'cat', 'head', 'tail', 'wc', 'grep', 'echo', 'pwd', 'date',
   'mkdir', 'touch', 'cp', 'mv', 'rm', 'find', 'sort', 'uniq', 'diff',
   'node', 'python3',
+  // Media production: render and inspect audio/video inside the workspace.
+  'ffmpeg', 'ffprobe', 'which', 'fc-list',
 ]);
 
 function parseCommand(command) {
@@ -605,7 +607,9 @@ async function toolRunCommand(args) {
       rest,
       {
         cwd: WORKSPACE_DIR,
-        timeout: 20_000,
+        // Media renders legitimately take minutes on a phone; other
+        // commands stay on a tight leash.
+        timeout: bin === 'ffmpeg' ? 600_000 : 20_000,
         maxBuffer: 256_000,
         // Stripped environment: no tokens or API keys reach commands.
         env: { PATH: process.env.PATH || '/usr/bin:/bin', HOME: WORKSPACE_DIR, NODE_ENV: 'production' },
@@ -613,7 +617,11 @@ async function toolRunCommand(args) {
       (err, stdout, stderr) => {
         const out = `${stdout || ''}${stderr ? `\n[stderr]\n${stderr}` : ''}`.trim();
         const status = err ? `exit ${err.code ?? 'error'}: ${err.message.split('\n')[0]}` : 'exit 0';
-        resolve(`$ ${argv.join(' ')}\n(${status})\n${out.slice(0, TOOL_RESULT_CHARS) || '(no output)'}`);
+        const report = `$ ${argv.join(' ')}\n(${status})\n${out.slice(0, TOOL_RESULT_CHARS) || '(no output)'}`;
+        // Non-zero exits must read as failures, with the output attached
+        // so the agent can fix its command instead of assuming success.
+        if (err) resolve({ failed: true, report });
+        else resolve({ failed: false, report });
       }
     );
   });
@@ -631,8 +639,14 @@ async function executeTool(call) {
     else if (name === 'list_files') result = await toolListFiles();
     else if (name === 'read_file') result = await toolReadFile(args);
     else if (name === 'write_file') result = await toolWriteFile(args);
-    else if (name === 'run_command') result = await toolRunCommand(args);
-    else result = `Unknown tool "${name}".`;
+    else if (name === 'run_command') {
+      const run = await toolRunCommand(args);
+      return {
+        name,
+        ok: !run.failed,
+        result: String(run.report).slice(0, TOOL_RESULT_CHARS + 500),
+      };
+    } else result = `Unknown tool "${name}".`;
     return { name, ok: true, result: String(result).slice(0, TOOL_RESULT_CHARS + 500) };
   } catch (err) {
     return { name, ok: false, result: `Error: ${String(err.message || err).slice(0, 500)}` };
