@@ -49,6 +49,9 @@ function showApp() {
 }
 
 async function boot() {
+  const tiktokResult = new URLSearchParams(location.search).get("tiktok");
+  if (tiktokResult === "connected") toast("TikTok connected. Agents can now request publications.");
+  if (tiktokResult === "error") toast("TikTok connection failed. Check the app credentials and redirect URI.");
   try {
     await api("/api/session");
     showApp();
@@ -188,6 +191,66 @@ function render() {
   renderDoc();
   updateComposer();
   refreshFiles();
+  renderPublish();
+}
+
+function renderPublish() {
+  const requests = state.publishRequests || [];
+  const block = $("publishBlock");
+  block.hidden = requests.length === 0;
+  const pending = requests.filter((r) => r.status === "pending").length;
+  $("publishMeta").textContent = pending ? `${pending} awaiting approval` : "";
+  const list = $("publishList");
+  list.replaceChildren();
+  for (const req of [...requests].reverse()) {
+    const li = document.createElement("li");
+    const info = document.createElement("div");
+    info.className = "publish-info";
+    const file = document.createElement("div");
+    file.className = "publish-file";
+    file.textContent = req.file;
+    const caption = document.createElement("div");
+    caption.className = "publish-caption";
+    caption.textContent = req.caption || "(no caption)";
+    info.append(file, caption);
+    if (req.error) {
+      const error = document.createElement("div");
+      error.className = "publish-error";
+      error.textContent = req.error;
+      info.append(error);
+    }
+    const status = document.createElement("span");
+    status.className = `publish-status is-${req.status}`;
+    status.textContent = `${req.status} · ${req.privacyLevel}`;
+    li.append(info, status);
+    if (req.status === "pending") {
+      const actions = document.createElement("div");
+      actions.className = "publish-actions";
+      const approve = document.createElement("button");
+      approve.type = "button";
+      approve.className = "file-dl";
+      approve.textContent = "Approve & publish";
+      approve.addEventListener("click", () => decidePublish(req.id, "approve"));
+      const reject = document.createElement("button");
+      reject.type = "button";
+      reject.className = "file-dl";
+      reject.textContent = "Reject";
+      reject.addEventListener("click", () => decidePublish(req.id, "reject"));
+      actions.append(approve, reject);
+      li.append(actions);
+    }
+    list.append(li);
+  }
+}
+
+async function decidePublish(id, decision) {
+  try {
+    await api(`/api/publish/${id}/${decision}`, { method: "POST" });
+    toast(decision === "approve" ? "Approved. Uploading to TikTok…" : "Publish request rejected.");
+    await refresh();
+  } catch (err) {
+    toast(err.message);
+  }
 }
 
 let filesSignature = "";
@@ -603,6 +666,16 @@ function fillSettings(s) {
   $("setToolWeb").checked = Boolean(s.tools?.web);
   $("setToolFiles").checked = Boolean(s.tools?.files);
   $("setToolTerminal").checked = Boolean(s.tools?.terminal);
+  $("setTikTokKey").value = s.tiktok?.clientKey || "";
+  $("setTikTokSecret").value = "";
+  $("tiktokSecretHint").textContent = s.tiktok?.hasClientSecret
+    ? `Saved secret: ${s.tiktok.clientSecretMasked} — leave empty to keep it.`
+    : "No client secret saved yet.";
+  $("setTikTokRedirect").value = s.tiktok?.redirectUri || "";
+  $("tiktokStatus").textContent = s.tiktok?.connected
+    ? `Connected (${s.tiktok.scope || "scopes granted"})`
+    : "Not connected";
+  $("tiktokDisconnectBtn").hidden = !s.tiktok?.connected;
   updateProviderHint();
 }
 
@@ -641,8 +714,36 @@ function collectSettings() {
       files: $("setToolFiles").checked,
       terminal: $("setToolTerminal").checked,
     },
+    tiktok: {
+      clientKey: $("setTikTokKey").value.trim(),
+      clientSecret: $("setTikTokSecret").value.trim(),
+      redirectUri: $("setTikTokRedirect").value.trim(),
+    },
   };
 }
+
+$("tiktokConnectBtn").addEventListener("click", async () => {
+  try {
+    // Save current settings first so the server has key/secret/redirect.
+    const saved = await api("/api/settings", { method: "PUT", body: collectSettings() });
+    fillSettings(saved.settings);
+    const { url } = await api("/api/tiktok/connect");
+    window.open(url, "_blank", "noopener");
+    toast("TikTok authorization opened in a new tab. Approve it there, then reopen Settings.");
+  } catch (err) {
+    $("settingsError").textContent = err.message;
+  }
+});
+
+$("tiktokDisconnectBtn").addEventListener("click", async () => {
+  try {
+    const data = await api("/api/tiktok/disconnect", { method: "POST" });
+    fillSettings(data.settings);
+    toast("TikTok disconnected. Tokens removed from the server.");
+  } catch (err) {
+    $("settingsError").textContent = err.message;
+  }
+});
 
 $("testBtn").addEventListener("click", async () => {
   const result = $("testResult");

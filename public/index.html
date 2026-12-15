@@ -133,6 +133,13 @@
           </div>
           <ul id="filesList" class="files-list"></ul>
         </div>
+        <div id="publishBlock" class="files-block" hidden>
+          <div class="files-head">
+            <span>TikTok publish requests</span>
+            <span id="publishMeta" class="meta-mono"></span>
+          </div>
+          <ul id="publishList" class="files-list publish-list"></ul>
+        </div>
       </section>
     </main>
   </div>
@@ -254,6 +261,29 @@
           Terminal (allowlisted commands inside the workspace)
         </label>
         <p class="field-hint">Web fetching blocks private addresses, files stay inside the workspace folder, and terminal commands run without a shell, without your tokens in the environment, and only from an allowlist (ls, cat, grep, node, python3, …). Every tool call is posted in the office chat. Terminal access runs real commands on this device: enable it only if you trust the models you use.</p>
+
+        <h4 class="settings-section">TikTok publishing (official API)</h4>
+        <div class="form-grid">
+          <div class="field">
+            <label for="setTikTokKey">Client key</label>
+            <input id="setTikTokKey" type="text" autocomplete="off" spellcheck="false" placeholder="From developers.tiktok.com">
+          </div>
+          <div class="field">
+            <label for="setTikTokSecret">Client secret</label>
+            <input id="setTikTokSecret" type="password" autocomplete="new-password" placeholder="Stored server-side, never shown to agents">
+            <span id="tiktokSecretHint" class="field-hint"></span>
+          </div>
+          <div class="field field-wide">
+            <label for="setTikTokRedirect">Redirect URI (must match your TikTok app)</label>
+            <input id="setTikTokRedirect" type="url" autocomplete="off" spellcheck="false" placeholder="https://agents.mirconegri.com/oauth/tiktok/callback">
+          </div>
+        </div>
+        <div class="tiktok-actions">
+          <button id="tiktokConnectBtn" class="btn btn-secondary" type="button">Connect TikTok account</button>
+          <button id="tiktokDisconnectBtn" class="btn btn-ghost" type="button" hidden>Disconnect</button>
+          <span id="tiktokStatus" class="meta-mono"></span>
+        </div>
+        <p class="field-hint">Agents can request a publication; nothing uploads until you approve it here. Tokens stay on the server and are never shown to agents. Note: TikTok only allows public posts from audited apps — until your app passes TikTok's audit, API posts are private (SELF_ONLY).</p>
 
         <h4 class="settings-section">Office behavior</h4>
         <div class="form-grid">
