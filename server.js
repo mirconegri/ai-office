@@ -514,10 +514,7 @@ async function toolWebFetch(args) {
   throw new Error('Too many redirects');
 }
 
-async function toolWebSearch(args) {
-  const query = String(args?.query || '').trim().slice(0, 300);
-  if (!query) throw new Error('query is required');
-  const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+async function fetchSearchPage(url) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 15_000);
   try {
@@ -526,31 +523,130 @@ async function toolWebSearch(args) {
       headers: {
         'User-Agent':
           'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36',
+        'Accept-Language': 'en-US,en;q=0.9',
+        Accept: 'text/html,application/xhtml+xml',
       },
     });
-    if (!res.ok) throw new Error(`Search failed with HTTP ${res.status}`);
-    const html = await res.text();
-    const results = [];
-    const blocks = html.split('result__body').slice(1, 9);
-    for (const block of blocks) {
-      const link = block.match(/result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/);
-      const snippet = block.match(/result__snippet"[^>]*>([\s\S]*?)<\/a>/);
-      if (!link) continue;
-      let href = link[1].replace(/&amp;/g, '&');
-      const uddg = href.match(/[?&]uddg=([^&]+)/);
-      if (uddg) href = decodeURIComponent(uddg[1]);
-      results.push(
-        `- ${htmlToText(link[2])}\n  ${href}\n  ${snippet ? htmlToText(snippet[1]) : ''}`
-      );
-    }
-    if (!results.length) return `No results for "${query}".`;
-    return `Search results for "${query}":\n\n${results.join('\n\n')}`.slice(
-      0,
-      TOOL_RESULT_CHARS
-    );
+    // Some backends answer 429/202 yet still serve a full results page;
+    // let the parser decide instead of failing on status alone.
+    return await res.text();
   } finally {
     clearTimeout(timeout);
   }
+}
+
+function parseBingResults(html) {
+  const results = [];
+  const blocks = html.split('b_algo').slice(1, 9);
+  for (const block of blocks) {
+    const link = block.match(/<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/);
+    if (!link) continue;
+    let href = link[1].replace(/&amp;/g, '&');
+    // Bing wraps results in /ck/a redirects with a base64url "u" parameter.
+    const u = href.match(/[?&]u=a1([A-Za-z0-9_-]+)/);
+    if (u) {
+      try {
+        href = Buffer.from(u[1], 'base64url').toString('utf8');
+      } catch {
+        /* keep the redirect URL */
+      }
+    }
+    const snippet = block.match(/<p[^>]*>([\s\S]*?)<\/p>/);
+    results.push(
+      `- ${htmlToText(link[2])}\n  ${href}\n  ${snippet ? htmlToText(snippet[1]) : ''}`
+    );
+  }
+  return results;
+}
+
+function parseBraveResults(html) {
+  const results = [];
+  const chunks = html.split('search-snippet-title');
+  for (let i = 1; i < chunks.length && results.length < 8; i++) {
+    const chunk = chunks[i];
+    const titleMatch = chunk.match(/title="([^"]*)"/);
+    if (!titleMatch) continue;
+    const title = htmlToText(titleMatch[1]);
+    if (!title || title === 'Brave Search') continue;
+    // The display URL (cite) sits just before the title in the same
+    // result block, i.e. at the tail of the previous chunk. Prefer it;
+    // fall back to a deep-link href inside this chunk.
+    let href = '';
+    const prevTail = chunks[i - 1].slice(-4000);
+    const cite = prevTail.match(/snippet-url[^>]*>([\s\S]*?)<\/cite>/);
+    if (cite) {
+      href = htmlToText(cite[1])
+        .replace(/\s*›\s*/g, '/')
+        .replace(/\s+/g, '');
+      if (href && !/^https?:\/\//.test(href)) href = `https://${href}`;
+    }
+    if (!href) {
+      const deep = chunk.slice(0, 6000).match(/class="deep-link[^>]*href="(https?:\/\/[^"]+)"/);
+      if (deep) href = deep[1].split('#')[0];
+    }
+    const desc = chunk.match(/generic-snippet[\s\S]*?<div class="content[^>]*>([\s\S]*?)<\/div>/);
+    results.push(`- ${title}\n  ${href}\n  ${desc ? htmlToText(desc[1]) : ''}`);
+  }
+  return results;
+}
+
+function parseDuckDuckGoResults(html) {
+  const results = [];
+  const blocks = html.split('result__body').slice(1, 9);
+  for (const block of blocks) {
+    const link = block.match(/result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/);
+    const snippet = block.match(/result__snippet"[^>]*>([\s\S]*?)<\/a>/);
+    if (!link) continue;
+    let href = link[1].replace(/&amp;/g, '&');
+    const uddg = href.match(/[?&]uddg=([^&]+)/);
+    if (uddg) href = decodeURIComponent(uddg[1]);
+    results.push(
+      `- ${htmlToText(link[2])}\n  ${href}\n  ${snippet ? htmlToText(snippet[1]) : ''}`
+    );
+  }
+  return results;
+}
+
+async function toolWebSearch(args) {
+  const query = String(args?.query || '').trim().slice(0, 300);
+  if (!query) throw new Error('query is required');
+  // Search backends rate-limit and bot-check aggressively (DuckDuckGo
+  // serves an anomaly page to many IPs), so try Bing first and fall
+  // back to DuckDuckGo; an empty parse counts as a backend failure.
+  const backends = [
+    {
+      name: 'Brave',
+      url: `https://search.brave.com/search?q=${encodeURIComponent(query)}`,
+      parse: parseBraveResults,
+    },
+    {
+      name: 'Bing',
+      url: `https://www.bing.com/search?q=${encodeURIComponent(query)}&count=8`,
+      parse: parseBingResults,
+    },
+    {
+      name: 'DuckDuckGo',
+      url: `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`,
+      parse: parseDuckDuckGoResults,
+    },
+  ];
+  const failures = [];
+  for (const backend of backends) {
+    try {
+      const html = await fetchSearchPage(backend.url);
+      const results = backend.parse(html);
+      if (results.length) {
+        return `Search results for "${query}" (via ${backend.name}):\n\n${results.join('\n\n')}`.slice(
+          0,
+          TOOL_RESULT_CHARS
+        );
+      }
+      failures.push(`${backend.name}: no parseable results`);
+    } catch (err) {
+      failures.push(`${backend.name}: ${String(err.message || err).slice(0, 100)}`);
+    }
+  }
+  return `No results for "${query}" (search backends unavailable: ${failures.join('; ')}).`;
 }
 
 function workspacePath(rawPath) {
@@ -1340,6 +1436,10 @@ async function callAI(agent, runSignal, correctionNote = '', toolContext = '') {
   const baseBody = {
     model: cfg.model,
     temperature: cfg.temperature,
+    // Agents return the FULL shared document every turn; without an
+    // explicit ceiling the provider default truncates long replies
+    // mid-JSON, which surfaces as MALFORMED_JSON.
+    max_tokens: Math.max(1024, Number(envGet('AI_MAX_TOKENS')) || 16384),
     ...providerThinkingParams(cfg),
     messages: [
       { role: 'system', content: system },
@@ -1518,28 +1618,34 @@ async function runOffice(startAgentId) {
       await saveState();
 
       async function callWithRetry(toolContext = '') {
-        // Transient failures (API timeout, network reset, 5xx) get up to
-        // two retries with backoff: a single slow DeepSeek response must
-        // not kill an otherwise healthy job.
+        // Transient failures (API timeout, network reset, 5xx) and
+        // malformed JSON get up to two retries: a single slow or
+        // truncated DeepSeek response must not kill a healthy job.
         const MAX_ATTEMPTS = 3;
+        let correctiveNote = '';
         for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
           try {
-            return await callAI(agent, abort.signal, '', toolContext);
+            return await callAI(agent, abort.signal, correctiveNote, toolContext);
           } catch (err) {
-            if (err.message === 'MALFORMED_JSON' && attempt === 1) {
-              return callAI(
-                agent,
-                abort.signal,
-                '\n\nIMPORTANT: your previous reply was not valid JSON. Reply again with ONLY the valid JSON object described above, no extra text.',
-                toolContext
+            if (abort.signal.aborted || attempt === MAX_ATTEMPTS) throw err;
+            if (err.message === 'MALFORMED_JSON') {
+              // Long full-document replies are the usual cause, so the
+              // corrective note also asks for compactness.
+              correctiveNote =
+                '\n\nIMPORTANT: your previous reply was not valid JSON (it may have been cut off). Reply again with ONLY the valid JSON object described above, no extra text. Keep deliverable_content complete but concise so the reply fits.';
+              pushMessage(
+                'system',
+                `${agent.name}: reply was not valid JSON. Asking for a corrected reply (${attempt}/${MAX_ATTEMPTS - 1})…`
               );
+              await saveState();
+              continue;
             }
             const transient =
               err.message === 'AI API timeout' ||
               err.status === 429 ||
               (Number(err.status) >= 500 && Number(err.status) < 600) ||
               /fetch failed|ECONNRESET|ETIMEDOUT|socket|network/i.test(String(err.message || ''));
-            if (!transient || attempt === MAX_ATTEMPTS || abort.signal.aborted) throw err;
+            if (!transient) throw err;
             pushMessage(
               'system',
               `${agent.name}: AI call hit a transient failure (${String(err.message).slice(0, 80)}). Retrying (${attempt}/${MAX_ATTEMPTS - 1})…`
