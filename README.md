@@ -20,31 +20,23 @@ designed for an Android ARM64 device running [Homedroid](https://homedroid.app)
 
 ## How it works
 
-```
-                        ┌─────────────────────────────────────────────┐
-                        │                 Browser (you)               │
-                        │  ┌──────────┐ ┌──────────┐ ┌─────────────┐  │
-                        │  │  Office  │ │ Internal │ │ Deliverable │  │
-                        │  │ floor    │ │  chat    │ │  (Markdown) │  │
-                        │  │  plan    │ │  feed    │ │             │  │
-                        │  └────┬─────┘ └────┬─────┘ └──────┬──────┘  │
-                        └───────┼────────────┼──────────────┼─────────┘
-                                │  polling every 2s (session cookie)
-                                ▼            ▼              ▼
-                        ┌─────────────────────────────────────────────┐
-                        │          ai-office server (Node.js)         │
-                        │                                             │
-                        │  ┌────────────┐   ┌──────────────────────┐  │
-                        │  │ REST API   │   │ Orchestrator         │  │
-                        │  │ /api/*     │──▶│ turn loop, MAX_TURNS │  │
-                        │  └────────────┘   │ AbortController stop │  │
-                        │  ┌────────────┐   └──────────┬───────────┘  │
-                        │  │ state.json │              │ JSON mode    │
-                        │  │ (DATA_DIR) │              ▼              │
-                        │  └────────────┘   ┌──────────────────────┐  │
-                        └───────────────────│ AI provider API      │──┘
-                                            │ DeepSeek/OpenRouter  │
-                                            └──────────────────────┘
+```mermaid
+flowchart TB
+    subgraph browser["Browser (you)"]
+        floor["Office floor plan"]
+        chat["Internal chat feed"]
+        doc["Deliverable (Markdown)"]
+    end
+    subgraph server["ai-office server (Node.js)"]
+        api["REST API /api/*"]
+        orch["Orchestrator<br/>turn loop, MAX_TURNS<br/>AbortController stop"]
+        state[("state.json<br/>(DATA_DIR)")]
+        api --> orch
+        orch --- state
+    end
+    provider["AI provider API<br/>DeepSeek / OpenRouter"]
+    browser -- "polling every 2s (session cookie)" --> api
+    orch -- "JSON mode" --> provider
 ```
 
 1. You assign a task from the web UI.
