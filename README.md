@@ -12,7 +12,7 @@ build step, no Docker. It starts instantly with `node server.js` and was
 designed for an Android ARM64 device running [Homedroid](https://homedroid.app)
 (Alpine Linux via `proot`), exposed through a Cloudflare Tunnel.
 
-![Node.js >= 18](https://img.shields.io/badge/node-%3E%3D18-brightgreen)
+![Node.js 22.23.4+](https://img.shields.io/badge/node-22.23.4%2B-brightgreen)
 ![Dependencies](https://img.shields.io/badge/dependencies-0-blue)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
